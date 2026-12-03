@@ -1563,3 +1563,39 @@ def test_negative_bulk_adder_is_not_in_public_gallery():
         bloq.GalleryItem("one_bit_adder")
     with pytest.raises(bloq.InvalidArgumentError):
         bloq._core.gallery_load("one_bit_adder")
+
+
+# ---------------------------------------------------------------------------
+# walking blocks with step words
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("letter", "start", "end"),
+    [
+        ("U", (0, 0), (0, 1)),
+        ("D", (0, 1), (0, 0)),
+        ("R", (0, 0), (1, 0)),
+        ("L", (1, 0), (0, 0)),
+    ],
+)
+@pytest.mark.parametrize("distance", [3, 5])
+def test_axial_full_step_letters_compile_from_python(letter, start, end, distance):
+    """Each axial letter R, L, U, D parses from BLOG text, compiles and
+    validates."""
+    graph = bloq.BlockGraph.from_text(f"""BLOG 1.0
+
+module main {{
+in q_in: data = 0
+out q_out: data = 2
+
+0: Port [{start[0]}, {start[1]}, 0] <In>
+1: walk ZXZ [{start[0]}, {start[1]}, 1] -> [{end[0]}, {end[1]}, 2] steps=[{letter}]
+2: Port [{end[0]}, {end[1]}, 3] <Out>
+[{start[0]}, {start[1]}, 0] -> +Z
+[{end[0]}, {end[1]}, 2] -> +Z
+}}
+""")
+    program = bloq.compile(graph, distance=distance)
+    program.validate()
+    assert program.qubit_count > 0
