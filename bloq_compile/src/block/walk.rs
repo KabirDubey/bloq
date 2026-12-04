@@ -1949,6 +1949,19 @@ mod tests {
             .with_boundary(boundary)
             .turned_to(movement)
             .expect("a word turns by quarter turns");
+        // A word may take at most `distance - 1` extra rounds over the base, so words
+        // with two more rounds than a one cell walk fit at distance 5, not at 3.
+        if extra_rounds as u32 + 1 >= distance {
+            let error = kind
+                .step_word(distance)
+                .expect_err("the word passes the cap");
+            let bloq_graph::StepWordError::TooManyExtraRounds(error) = error else {
+                panic!("expected too many extra rounds at distance {distance}");
+            };
+            assert_eq!(error.extra, extra_rounds as u32 + 1);
+            assert_eq!(error.max_extra, distance - 1);
+            return;
+        }
         let steps = kind.step_word(distance).expect("the word spans one cell");
         assert_eq!(steps.len(), distance as usize + 1 + extra_rounds);
         let chunks = make_step_chunks(boundary.y(), distance, &steps, |index| {

@@ -433,7 +433,7 @@ fn explicit_step_words_emit_deterministic_memory_stim() {
             // That word takes 6 extra rounds, c = 6, and `c < d` refuses it
             // at d = 3 and d = 5.
             if modifiers == "steps=UR,UR,DL,DL,[UR,UL]" {
-                walk_step_count(distance, (0, 1), modifiers).unwrap_err();
+                assert_refused_by_the_extra_round_cap(distance, modifiers, 6);
                 continue;
             }
             let text = step_word_memory_stim(distance, modifiers);
@@ -460,6 +460,12 @@ fn explicit_step_words_emit_deterministic_memory_stim() {
             "steps=R,L,[U]",
             "steps=R,[U],L",
         ] {
+            // Two rounds more than a walk of its kind, c = 3: refused at
+            // d = 3, where `c < d` fails, and built at d = 5.
+            if distance == 3 && modifiers != "steps=[U,U]" {
+                assert_refused_by_the_extra_round_cap(distance, modifiers, 3);
+                continue;
+            }
             let text = step_word_memory_stim(distance, modifiers);
             let circuit: Circuit = text.parse().unwrap();
             assert_eq!(circuit.num_observables(), 1, "{modifiers} d{distance}");
@@ -566,6 +572,21 @@ fn step_words_with_a_head_or_a_tail_emit_deterministic_memory_stim() {
                     );
                     let case = format!("{kind} ({x},{y}) {word} d{distance}");
                     let graph = bloq_graph::parse_blog_to_graph(&blog).expect(&case);
+                    // Two rounds more than a walk of its kind, c = 3: refused
+                    // at d = 3, where `c < d` fails.
+                    if distance == 3 && axial_rounds == Some(d + 3) {
+                        let error = ctx.compile(&graph).unwrap_err();
+                        assert!(
+                            matches!(
+                                &error,
+                                bloq_compile::CompileError::WalkingConstruction(
+                                    bloq_compile::WalkError::StepWordTooManyExtraRounds(cap)
+                                ) if cap.extra == 3 && cap.max_extra == 2
+                            ),
+                            "{case}: refused for another reason: {error}"
+                        );
+                        continue;
+                    }
                     let program = ctx.compile(&graph).expect(&case).bloq;
                     let circuit: Circuit = emit_bloq_stim(&program).unwrap().parse().unwrap();
                     assert_eq!(circuit.num_observables(), 1, "{case}");
@@ -606,6 +627,19 @@ fn walk_memory_program(distance: u32, kind: &str, movement: (i32, i32), modifier
     let case = format!("{kind} ({x},{y}) {modifiers} d{distance}");
     let graph = bloq_graph::parse_blog_to_graph(&blog).expect(&case);
     make_context(distance).compile(&graph).expect(&case).bloq
+}
+
+/// Asserts that the step word `modifiers`, walking one cell in `+y`, is
+/// refused at `distance` only because it takes `extra` extra rounds, which is
+/// not less than `distance`.
+fn assert_refused_by_the_extra_round_cap(distance: u32, modifiers: &str, extra: u32) {
+    match walk_step_count(distance, (0, 1), modifiers) {
+        Err(bloq_graph::StepWordError::TooManyExtraRounds(cap)) => {
+            assert_eq!(cap.extra, extra, "{modifiers} d{distance}");
+            assert_eq!(cap.max_extra, distance - 1, "{modifiers} d{distance}");
+        }
+        other => panic!("{modifiers} d{distance}: expected the extra round cap, got {other:?}"),
+    }
 }
 
 /// The number of rounds the walk of [`walk_memory_program`] takes, or why
@@ -826,14 +860,17 @@ fn assert_step_words_keep_the_distance(distance: u32) {
             assert_distance(&reference, &format!("{kind} {shorthand} d{distance}"));
             for &(modifiers, own_circuit) in words {
                 let case = format!("{kind} {modifiers} d{distance}");
-                // `c = 6` for this word: refused at d = 3 and d = 5, where
-                // `c < d` fails.
+                // `c = 6` for the first word: refused at d = 3 and d = 5,
+                // where `c < d` fails. `c = 3` for the axial words that leave
+                // the line of motion and return: refused at d = 3 only.
                 if let Err(error) = walk_step_count(distance, (0, 1), modifiers) {
                     assert!(
                         matches!(error, bloq_graph::StepWordError::TooManyExtraRounds(_)),
                         "{case}: refused for another reason: {error}"
                     );
-                    assert_eq!(modifiers, "steps=UR,UR,DL,DL,[UR,UL]", "{case}");
+                    let refused = modifiers == "steps=UR,UR,DL,DL,[UR,UL]"
+                        || (distance == 3 && AXIAL[5..].iter().any(|word| word.0 == modifiers));
+                    assert!(refused, "{case}");
                     continue;
                 }
                 let text = noisy_step_word_memory_stim(distance, kind, modifiers);
