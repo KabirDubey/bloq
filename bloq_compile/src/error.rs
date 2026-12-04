@@ -154,15 +154,22 @@ pub enum CompileError {
     },
     /// Two same-layer nodes own the same physical qubit.
     #[error(
-        "WF-LAYOUT: same-layer Bloq nodes {first:?} and {second:?} own overlapping physical qubit {qubit:?}"
+        "WF-LAYOUT: blocks {first_blocks} (node {first:?}) and {second_blocks} (node {second:?}) both use physical qubit {qubit:?} in round {round} of one layer"
     )]
+    #[non_exhaustive]
     OverlappingNodeQubit {
         /// First conflicting node.
         first: bloq_ir::BloqNodeId,
         /// Second conflicting node.
         second: bloq_ir::BloqNodeId,
+        /// Source block positions of the first node.
+        first_blocks: String,
+        /// Source block positions of the second node.
+        second_blocks: String,
         /// Shared physical coordinate.
         qubit: IVec2,
+        /// First round, counted from the start of the node, in which both use the qubit.
+        round: u32,
     },
     /// A dependency forces another node to reuse a qubit while a temporal
     /// seam still carries its state to an unexecuted consumer.

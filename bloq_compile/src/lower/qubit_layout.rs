@@ -1,47 +1,52 @@
 use std::collections::BTreeMap;
 use std::ops::Bound::Excluded;
+use std::rc::Rc;
 
+use bloq_circuit::{BodyId, CoordCircuit, Op};
 use bloq_graph::BlockGraph;
 use bloq_ir::lowering::{NodeTemplateInstanceMergeError, PredicateAnalysis, TemplateInstance};
 use bloq_ir::{
     Bloq, BloqNode, BloqNodeId, BloqValidationError, NodeProvenance, SubGraph, TemplateId, ValueRef,
 };
-use glam::{IVec2, IVec3};
+use glam::IVec2;
 
 use crate::CompileError;
 
-/// Validate same-layer physical-qubit ownership in `bloq`.
+/// Validate same-round physical-qubit ownership in `bloq`.
 ///
-/// Two nodes may overlap where source adjacency permits it or their predicates
-/// are mutually exclusive. Validation runs at every graph level, so nodes inside
+/// The check compares two nodes of one layer by the index of each round from
+/// the start of its node: round `r` of one node against round `r` of the
+/// other. Two nodes may share a physical qubit
+/// when they never use it in the same round, or when their predicates are
+/// mutually exclusive. A round is the span of moments up to the one in which
+/// the node measures (and the moment boundary after it), so a template without
+/// a measurement is one round. A region node reports its whole footprint as
+/// one round, because the timing of its body nodes is not fixed. Layer
+/// footprints decide which pairs to compare; only a pair that overlaps in a
+/// round is refused. Validation runs at every graph level, so nodes inside
 /// RUS retry bodies are covered. Each
 /// level is checked in isolation: separate `SubGraph`s never cross-check, which
 /// is exactly the intended semantics — a region reports its whole footprint as
 /// one node at the parent level, and each body has its own execution scope.
-/// Hierarchical source graphs are explicitly projected to their flat topology
-/// for this audit; native compilation retains its definition ownership.
+/// The `source` graph is not read: the check looks at `bloq` alone, and a
+/// source block no longer exempts a pair of nodes. The parameter stays so
+/// that the signature does not change.
 ///
 /// # Errors
 ///
-/// Returns [`CompileError::OverlappingNodeQubit`] for the first disallowed overlap.
+/// Returns [`CompileError::OverlappingNodeQubit`] for the first qubit that two
+/// nodes use in the same round. The cost is linear in the number of operations
+/// of the nodes whose footprints overlap, plus the footprint pass of the
+/// layer check.
 pub fn validate_bloq_qubit_layout_for_source(
     bloq: &Bloq,
-    source: &BlockGraph,
+    _source: &BlockGraph,
 ) -> Result<(), CompileError> {
-    let flat = source
-        .has_module_structure()
-        .then(|| source.flatten())
-        .transpose()?;
-    validate_bloq_qubit_layout_with_limits(
-        bloq,
-        flat.as_ref().unwrap_or(source),
-        bloq_utils::boolean::BooleanLimits::DEFAULT,
-    )
+    validate_bloq_qubit_layout_with_limits(bloq, bloq_utils::boolean::BooleanLimits::DEFAULT)
 }
 
 pub(crate) fn validate_bloq_qubit_layout_with_limits(
     bloq: &Bloq,
-    source: &BlockGraph,
     limits: bloq_utils::boolean::BooleanLimits,
 ) -> Result<(), CompileError> {
     let mut template_runs = crate::FxMap::default();
@@ -54,14 +59,7 @@ pub(crate) fn validate_bloq_qubit_layout_with_limits(
         // (no path either way) same-layer overlaps. Top-level nodes on different
         // layers share qubits through the order edges of the occupancy pass.
         let skip_sequential = !path.segments().is_empty();
-        validate_level_qubit_layout(
-            bloq,
-            source,
-            level,
-            skip_sequential,
-            limits,
-            &mut template_runs,
-        )?;
+        validate_level_qubit_layout(bloq, level, skip_sequential, limits, &mut template_runs)?;
     }
     Ok(())
 }
@@ -71,7 +69,6 @@ pub(crate) fn validate_bloq_qubit_layout_with_limits(
 /// exempt because they occupy the shared footprint at different times.
 fn validate_level_qubit_layout(
     bloq: &Bloq,
-    source: &BlockGraph,
     level: &SubGraph,
     skip_sequential: bool,
     limits: bloq_utils::boolean::BooleanLimits,
@@ -93,14 +90,26 @@ fn validate_level_qubit_layout(
         return Err(BloqValidationError::CyclicGraph.into());
     }
     let mut predicates = PredicateAnalysis::with_limits(level, limits);
-    let mut allowed_pairs = crate::FxMap::default();
+    let mut sequential_pairs = crate::FxMap::default();
     let mut scratch = level.path_scratch();
+    let mut rounds = RoundTables::default();
     for nodes in layers.values() {
+        let mut users = crate::FxMap::<UserKey, UserPlacements>::default();
+        let mut clashes = crate::FxMap::<(UserKey, UserKey), Option<(IVec2, u32)>>::default();
         // One interval index per row and x parity. A stride-2 run stays one
         // interval regardless of code distance.
         let mut occupied = crate::FxMap::<(i32, i32), BTreeMap<i64, OccupiedRun>>::default();
         for &(right_id, right) in nodes {
             let footprints = guarded_footprints(bloq, level, right_id, right, template_runs)?;
+            for footprint in &footprints {
+                users.insert(
+                    (right_id, footprint.guard),
+                    UserPlacements {
+                        placements: Rc::clone(&footprint.placements),
+                        opaque: footprint.opaque,
+                    },
+                );
+            }
             let mut conflict = None;
             for footprint in &footprints {
                 for run in &footprint.runs {
@@ -113,27 +122,25 @@ fn validate_level_qubit_layout(
                         .into_iter()
                         .chain(row.range((Excluded(run.start), Excluded(run.end))));
                     for (&start, interval) in candidates {
-                        let x_index = run.start.max(start);
-                        if x_index >= interval.end {
+                        if run.start.max(start) >= interval.end {
                             continue;
                         }
-                        let x = (2 * x_index + i64::from(run.parity)) as i32;
                         for &(left_id, left_guard) in &interval.users {
-                            let allowed =
-                                *allowed_pairs.entry((left_id, right_id)).or_insert_with(|| {
-                                    allows_same_layer_qubit_overlap(source, &level[left_id], right)
-                                        || (skip_sequential
-                                            && (level.has_path_with_scratch(
-                                                left_id,
-                                                right_id,
-                                                &mut scratch,
-                                            ) || level.has_path_with_scratch(
-                                                right_id,
-                                                left_id,
-                                                &mut scratch,
-                                            )))
+                            let sequential = *sequential_pairs
+                                .entry((left_id, right_id))
+                                .or_insert_with(|| {
+                                    skip_sequential
+                                        && (level.has_path_with_scratch(
+                                            left_id,
+                                            right_id,
+                                            &mut scratch,
+                                        ) || level.has_path_with_scratch(
+                                            right_id,
+                                            left_id,
+                                            &mut scratch,
+                                        ))
                                 });
-                            if allowed
+                            if sequential
                                 || !predicates
                                     .overlap_values(left_guard, footprint.guard)
                                     .map_err(|source| match source {
@@ -151,7 +158,24 @@ fn validate_level_qubit_layout(
                             {
                                 continue;
                             }
-                            let key = (left_id.0, x, run.y);
+                            let pair = ((left_id, left_guard), (right_id, footprint.guard));
+                            let clash = match clashes.get(&pair) {
+                                Some(clash) => *clash,
+                                None => {
+                                    let clash = first_round_clash(
+                                        bloq,
+                                        &mut rounds,
+                                        (pair.0, &users[&pair.0]),
+                                        (pair.1, &users[&pair.1]),
+                                    )?;
+                                    clashes.insert(pair, clash);
+                                    clash
+                                }
+                            };
+                            let Some((qubit, round)) = clash else {
+                                continue;
+                            };
+                            let key = (left_id.0, qubit.x, qubit.y, round);
                             if conflict.is_none_or(|previous| key < previous) {
                                 conflict = Some(key);
                             }
@@ -159,11 +183,15 @@ fn validate_level_qubit_layout(
                     }
                 }
             }
-            if let Some((left, x, y)) = conflict {
+            if let Some((left, x, y, round)) = conflict {
+                let first = BloqNodeId(left);
                 return Err(CompileError::OverlappingNodeQubit {
-                    first: BloqNodeId(left),
+                    first,
                     second: right_id,
+                    first_blocks: block_names(&level[first]),
+                    second_blocks: block_names(right),
                     qubit: IVec2::new(x, y),
+                    round,
                 });
             }
             for footprint in footprints {
@@ -183,6 +211,221 @@ fn validate_level_qubit_layout(
 struct GuardedFootprint {
     guard: Option<ValueRef>,
     runs: Vec<QubitRun>,
+    /// The distinct template placements behind `runs`.
+    placements: Rc<Vec<Placement>>,
+    /// Whether the node's rounds are not fixed relative to its layer.
+    opaque: bool,
+}
+
+type Placement = (TemplateId, IVec2);
+type UserKey = (BloqNodeId, Option<ValueRef>);
+
+struct UserPlacements {
+    placements: Rc<Vec<Placement>>,
+    opaque: bool,
+}
+
+/// Qubits used in each round of a template, sorted and unique within a round.
+type RoundQubits = Vec<Vec<IVec2>>;
+
+/// The most unrolled operations one template walk visits. A template past it
+/// counts as one round, which is the old whole footprint comparison.
+const ROUND_WALK_BUDGET: usize = 1 << 24;
+
+#[derive(Default)]
+struct RoundTables {
+    templates: crate::FxMap<TemplateId, Rc<RoundQubits>>,
+    users: crate::FxMap<(UserKey, bool), Rc<RoundQubits>>,
+}
+
+struct RoundWalk {
+    rounds: RoundQubits,
+    measured: bool,
+    budget: usize,
+}
+
+impl RoundWalk {
+    fn close_round(&mut self) {
+        if self.measured {
+            self.rounds.push(Vec::new());
+            self.measured = false;
+        }
+    }
+
+    fn current(&mut self) -> &mut Vec<IVec2> {
+        self.rounds.last_mut().expect("a walk keeps one open round")
+    }
+
+    /// Returns `false` when the body is missing, recursive or past the budget.
+    fn walk(&mut self, circuit: &CoordCircuit, body: BodyId, stack: &mut Vec<BodyId>) -> bool {
+        if stack.contains(&body) {
+            return false;
+        }
+        let Some(body_ops) = circuit.body(body).map(bloq_circuit::CircuitBody::ops) else {
+            return false;
+        };
+        stack.push(body);
+        for step in body_ops {
+            if self.budget == 0 {
+                return false;
+            }
+            self.budget -= 1;
+            match step {
+                Op::Tick => self.close_round(),
+                // A repeat is not a moment boundary: only a Tick ends a round,
+                // so a measurement followed by a repeat body without a Tick
+                // keeps the body's qubits in the measured round.
+                Op::Repeat { body, repetitions } => {
+                    for _ in 0..*repetitions {
+                        if !self.walk(circuit, *body, stack) {
+                            return false;
+                        }
+                    }
+                }
+                Op::Gate { qubits, .. } => self.current().extend(qubits.iter().copied()),
+                Op::Measure { qubits, .. } => {
+                    self.current().extend(qubits.iter().copied());
+                    self.measured = true;
+                }
+                Op::MPP { products, .. } => {
+                    for product in products {
+                        self.current()
+                            .extend(product.iter().map(|(coord, _)| *coord));
+                    }
+                    self.measured = true;
+                }
+                Op::ConditionalPauli(corrections) => self
+                    .current()
+                    .extend(corrections.iter().map(|correction| correction.target)),
+                // Noise decorates an operation and does not use a qubit itself.
+                Op::Depolarize1 { .. } | Op::Depolarize2 { .. } | Op::PauliError { .. } => {}
+            }
+        }
+        stack.pop();
+        true
+    }
+}
+
+/// The qubits a template uses in each of its rounds. A round ends at the first
+/// moment boundary after a measurement. A template that cannot be walked is
+/// one round holding all its qubits.
+fn template_round_qubits(template: &bloq_ir::lowering::BloqTemplate) -> RoundQubits {
+    let circuit = &template.circuit;
+    let mut walk = RoundWalk {
+        rounds: vec![Vec::new()],
+        measured: false,
+        budget: ROUND_WALK_BUDGET,
+    };
+    let mut rounds = if walk.walk(circuit, circuit.entry_body(), &mut Vec::new()) {
+        walk.rounds
+    } else {
+        vec![template.qubits().to_vec()]
+    };
+    rounds.retain(|round| !round.is_empty());
+    for round in &mut rounds {
+        round.sort_unstable_by_key(|qubit| (qubit.x, qubit.y));
+        round.dedup();
+    }
+    rounds
+}
+
+/// The qubits `user` holds in each round, shifted to their placements. With
+/// `collapsed` all rounds are one.
+fn user_round_qubits(
+    bloq: &Bloq,
+    tables: &mut RoundTables,
+    key: UserKey,
+    user: &UserPlacements,
+    collapsed: bool,
+) -> Result<Rc<RoundQubits>, CompileError> {
+    if let Some(rounds) = tables.users.get(&(key, collapsed)) {
+        return Ok(Rc::clone(rounds));
+    }
+    let mut rounds = RoundQubits::new();
+    for &(template_id, offset) in user.placements.iter() {
+        let Some(template) = bloq.templates().get(template_id) else {
+            continue;
+        };
+        let local = Rc::clone(
+            tables
+                .templates
+                .entry(template_id)
+                .or_insert_with(|| Rc::new(template_round_qubits(template))),
+        );
+        for (index, qubits) in local.iter().enumerate() {
+            let index = if collapsed { 0 } else { index };
+            if rounds.len() <= index {
+                rounds.resize_with(index + 1, Vec::new);
+            }
+            for &qubit in qubits {
+                rounds[index].push(bloq_circuit::checked_translate_coordinate(qubit, offset)?);
+            }
+        }
+    }
+    for round in &mut rounds {
+        round.sort_unstable_by_key(|qubit| (qubit.x, qubit.y));
+        round.dedup();
+    }
+    let rounds = Rc::new(rounds);
+    tables.users.insert((key, collapsed), Rc::clone(&rounds));
+    Ok(rounds)
+}
+
+/// The least qubit (by x, then y) that both users hold in one round, with the
+/// first such round. Rounds are compared by node local index; if either node
+/// has no fixed timing, every round counts as one.
+///
+/// Why the index is sound although aligned lanes can start at different
+/// moments (an `Anchor::End` lane is right aligned): emission never runs two
+/// nodes that share a qubit at the same time. The unaligned Stim emitter
+/// writes one node after another. The aligned emitter never puts two lanes
+/// with a common qubit into one slot (`slices_conflict` in
+/// `bloq_ir/src/alignment.rs`, test
+/// `qubit_overlap_and_causal_reachability_serialize_lanes`). So a start
+/// offset never turns an accepted pair into a real clash; the check is the
+/// layout rule that a layer's nodes may run in parallel on hardware.
+fn first_round_clash(
+    bloq: &Bloq,
+    tables: &mut RoundTables,
+    (left_key, left): (UserKey, &UserPlacements),
+    (right_key, right): (UserKey, &UserPlacements),
+) -> Result<Option<(IVec2, u32)>, CompileError> {
+    let collapsed = left.opaque || right.opaque;
+    let left_rounds = user_round_qubits(bloq, tables, left_key, left, collapsed)?;
+    let right_rounds = user_round_qubits(bloq, tables, right_key, right, collapsed)?;
+    let mut best: Option<(i32, i32, u32)> = None;
+    for (round, (left, right)) in left_rounds.iter().zip(right_rounds.iter()).enumerate() {
+        let (mut i, mut j) = (0, 0);
+        while i < left.len() && j < right.len() {
+            let (a, b) = ((left[i].x, left[i].y), (right[j].x, right[j].y));
+            match a.cmp(&b) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    let key = (a.0, a.1, round as u32);
+                    if best.is_none_or(|previous| key < previous) {
+                        best = Some(key);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(best.map(|(x, y, round)| (IVec2::new(x, y), round)))
+}
+
+/// The source blocks of a node, for an error message.
+fn block_names(node: &BloqNode) -> String {
+    match &node.provenance {
+        NodeProvenance::BlockComponent { members } if !members.is_empty() => {
+            let names = members
+                .iter()
+                .map(|member| format!("({},{},{})", member.pos.x, member.pos.y, member.pos.z))
+                .collect::<Vec<_>>();
+            format!("[{}]", names.join(", "))
+        }
+        _ => "[no source block]".to_owned(),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -282,11 +525,12 @@ fn append_node_runs(
     node: &BloqNode,
     template_runs: &mut crate::FxMap<TemplateId, Vec<QubitRun>>,
     runs: &mut Vec<QubitRun>,
+    placements: &mut Vec<Placement>,
 ) -> Result<(), CompileError> {
     if let Some(region) = node.try_region() {
         for (_, body) in region.bodies() {
             for (_, body_node) in body.nodes() {
-                append_node_runs(bloq, body_node, template_runs, runs)?;
+                append_node_runs(bloq, body_node, template_runs, runs, placements)?;
             }
         }
     } else if let Some(quantum) = node.try_quantum() {
@@ -294,6 +538,7 @@ fn append_node_runs(
         for instance in &quantum.instances {
             if seen.insert((instance.template_id, instance.offset)) {
                 append_instance_runs(bloq, node, instance, template_runs, runs)?;
+                placements.push((instance.template_id, instance.offset));
             }
         }
     }
@@ -363,10 +608,13 @@ fn guarded_footprints(
             })
             .transpose()?;
         let mut runs = Vec::new();
-        append_node_runs(bloq, node, template_runs, &mut runs)?;
+        let mut placements = Vec::new();
+        append_node_runs(bloq, node, template_runs, &mut runs, &mut placements)?;
         return Ok(vec![GuardedFootprint {
             guard,
             runs: merge_runs(runs),
+            placements: Rc::new(placements),
+            opaque: node.try_region().is_some(),
         }]);
     };
     // Keep the first producer for each slot, as the previous per-guard search did.
@@ -403,89 +651,37 @@ fn guarded_footprints(
             }
         }
     }
-    let mut groups = crate::FxMap::<Option<ValueRef>, Vec<QubitRun>>::default();
+    let mut groups = crate::FxMap::<Option<ValueRef>, (Vec<QubitRun>, Vec<Placement>)>::default();
     let mut seen = crate::FxSet::default();
     for instance in &quantum.instances {
         let guard = guards.get(&instance.id).copied();
-        let runs = groups.entry(guard).or_default();
+        let (runs, placements) = groups.entry(guard).or_default();
         if seen.insert((guard, instance.template_id, instance.offset)) {
             append_instance_runs(bloq, node, instance, template_runs, runs)?;
+            placements.push((instance.template_id, instance.offset));
         }
     }
     Ok(groups
         .into_iter()
-        .map(|(guard, runs)| GuardedFootprint {
+        .map(|(guard, (runs, placements))| GuardedFootprint {
             guard,
             runs: merge_runs(runs),
+            placements: Rc::new(placements),
+            opaque: false,
         })
         .collect())
-}
-
-fn allows_same_layer_qubit_overlap(source: &BlockGraph, left: &BloqNode, right: &BloqNode) -> bool {
-    let NodeProvenance::BlockComponent {
-        members: left_members,
-    } = &left.provenance
-    else {
-        return false;
-    };
-    let NodeProvenance::BlockComponent {
-        members: right_members,
-    } = &right.provenance
-    else {
-        return false;
-    };
-    if left_members.is_empty() || right_members.is_empty() {
-        return false;
-    }
-
-    left_members.iter().all(|left| {
-        right_members
-            .iter()
-            .all(|right| walking_soft_corridor_overlap_allowed(source, left.pos, right.pos))
-    })
-}
-
-fn walking_soft_corridor_overlap_allowed(source: &BlockGraph, left: IVec3, right: IVec3) -> bool {
-    if left == right {
-        return false;
-    }
-    let Some(left_block) = source.get_block(left) else {
-        return false;
-    };
-    let Some(right_block) = source.get_block(right) else {
-        return false;
-    };
-    let left_kind = left_block.kind();
-    let right_kind = right_block.kind();
-    let right_offsets = right_kind.reserved_offsets();
-    let mut has_allowed_overlap = false;
-
-    for left_offset in left_kind.reserved_offsets() {
-        let overlap_pos = left + left_offset;
-        if right_offsets
-            .iter()
-            .any(|&right_offset| right + right_offset == overlap_pos)
-        {
-            if !left_kind.allows_reserved_overlap(left, right_kind, right, overlap_pos) {
-                return false;
-            }
-            has_allowed_overlap = true;
-        }
-    }
-
-    has_allowed_overlap
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bloq_circuit::{CoordCircuit, GateType};
+    use bloq_circuit::GateType;
     use bloq_graph::{Block, BlockKind, WalkingBoundaryKind, WalkingKind};
     use bloq_ir::{
         BloqEdge, ClassicalExpr, RegionNode, SourceBlockRef,
         lowering::{BloqTemplate, TemplateInstanceId},
     };
-    use glam::{ivec2, ivec3};
+    use glam::{IVec3, ivec2, ivec3};
 
     fn single_qubit_node(
         bloq: &mut Bloq,
@@ -585,6 +781,8 @@ mod tests {
                         first: actual_first,
                         second: actual_second,
                         qubit: actual_qubit,
+                        round: 0,
+                        ..
                     }),
                 ) => assert_eq!(
                     (actual_first, actual_second, actual_qubit),
@@ -703,6 +901,7 @@ mod tests {
                 first: actual_first,
                 second: actual_second,
                 qubit,
+                ..
             } if actual_first == first && actual_second == third && qubit == ivec2(6, 0)
         ));
     }
@@ -748,7 +947,6 @@ mod tests {
         validate_bloq_qubit_layout_for_source(&bloq, &BlockGraph::new()).unwrap();
         let error = validate_bloq_qubit_layout_with_limits(
             &bloq,
-            &BlockGraph::new(),
             bloq_utils::boolean::BooleanLimits {
                 max_steps: 0,
                 ..bloq_utils::boolean::BooleanLimits::UNLIMITED
@@ -857,8 +1055,30 @@ mod tests {
         assert_eq!(footprints[0].guard, first.value_ref());
     }
 
+    /// A node whose circuit uses `first` in round 0 and, after a measurement
+    /// and a tick, `second` in round 1.
+    fn two_round_node(
+        bloq: &mut Bloq,
+        pos: glam::IVec3,
+        first: glam::IVec2,
+        second: glam::IVec2,
+        instance_id: TemplateInstanceId,
+    ) -> BloqNode {
+        let mut circuit = CoordCircuit::new();
+        circuit.do_gate(GateType::H, [first]).unwrap();
+        circuit.measure(bloq_circuit::PauliBasis::Z, [first]);
+        circuit.tick();
+        circuit.do_gate(GateType::H, [second]).unwrap();
+        let template = bloq.add_template(BloqTemplate::new(circuit));
+        let mut node = BloqNode::from_members(vec![SourceBlockRef { pos }]);
+        node.expect_quantum_mut()
+            .instances
+            .push(TemplateInstance::new(instance_id, template, ivec2(0, 0)));
+        node
+    }
+
     #[test]
-    fn source_aware_qubit_layout_allows_walking_soft_corridor_overlap() {
+    fn two_walks_on_one_qubit_in_one_round_are_refused_naming_both_blocks() {
         let walking = WalkingKind::new(WalkingBoundaryKind::ZXZ, IVec2::ONE).unwrap();
         let mut source = BlockGraph::new();
         source.add_block(Block::new(ivec3(0, 0, 0), BlockKind::Walking(walking)));
@@ -866,11 +1086,133 @@ mod tests {
             ivec3(0, 1, 0),
             BlockKind::Walking(walking.with_boundary(WalkingBoundaryKind::XZX)),
         ));
-
         let bloq = same_layer_overlap_bloq(ivec3(0, 0, 0), ivec3(0, 1, 0));
 
-        validate_bloq_qubit_layout_for_source(&bloq, &source)
-            .expect("parallel walking soft-corridor source overlap is valid");
+        let error = validate_bloq_qubit_layout_for_source(&bloq, &source)
+            .expect_err("two walks on one qubit in one round clash");
+        match &error {
+            CompileError::OverlappingNodeQubit {
+                first_blocks,
+                second_blocks,
+                qubit,
+                round,
+                ..
+            } => {
+                assert_eq!(first_blocks, "[(0,0,0)]");
+                assert_eq!(second_blocks, "[(0,1,0)]");
+                assert_eq!(*qubit, ivec2(0, 0));
+                assert_eq!(*round, 0);
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        let text = error.to_string();
+        assert!(
+            text.contains("(0,0,0)") && text.contains("(0,1,0)"),
+            "{text}"
+        );
+        assert!(text.contains("round 0"), "{text}");
+    }
+
+    /// A slow slide `[UR,DR]` along `+x` and a wiggle in the cell above it,
+    /// in one layer. A wiggle `[UR,DL]` steps up and down in the same rounds
+    /// as the slide (in phase) and shares no qubit with it. A wiggle `[DL,UR]`
+    /// steps down when the slide steps up (out of phase). Then both use the
+    /// free line of qubits between the two patches in one round.
+    #[test]
+    fn a_wiggle_out_of_phase_with_a_slide_is_refused() {
+        let graph = |wiggle: &str| {
+            BlockGraph::from_blog_text(&format!(
+                "BLOG 1.0
+
+module main {{
+in a: data = 0
+in b: data = 1
+out c: data = 4
+out e: data = 5
+
+0: Port [0, 0, 0] <In>
+1: Port [0, 1, 0] <In>
+2: walk ZXZ [0, 0, 1] -> [1, 0, 2] steps=[UR,DR]
+3: walk ZXZ [0, 1, 1] -> [0, 1, 2] steps={wiggle}
+4: Port [1, 0, 3] <Out>
+5: Port [0, 1, 3] <Out>
+[0, 0, 0] -> +Z
+[0, 1, 0] -> +Z
+[1, 0, 2] -> +Z
+[0, 1, 2] -> +Z
+}}
+"
+            ))
+            .unwrap()
+        };
+        crate::compile(&graph("[UR,DL]"), 3).expect("the wiggle in phase shares no qubit");
+        let error = crate::compile(&graph("[DL,UR]"), 3)
+            .expect_err("the wiggle out of phase shares a qubit in one round");
+        match &error {
+            CompileError::OverlappingNodeQubit {
+                first_blocks,
+                second_blocks,
+                qubit,
+                ..
+            } => {
+                // The free line y = 2d + 1 = 7 between the two patches at d = 3.
+                assert_eq!(qubit.y, 7, "{error}");
+                let blocks = [first_blocks.as_str(), second_blocks.as_str()];
+                assert!(blocks.contains(&"[(0,0,1)]"), "{error}");
+                assert!(blocks.contains(&"[(0,1,1)]"), "{error}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_shared_qubit_in_different_rounds_is_accepted() {
+        // The old whole footprint check refused this pair: both nodes touch
+        // (0, 0) at one layer. Node 0 uses it in round 0 and node 1 in round 1.
+        let mut bloq = Bloq::new();
+        let first = two_round_node(
+            &mut bloq,
+            ivec3(0, 0, 0),
+            ivec2(0, 0),
+            ivec2(2, 0),
+            TemplateInstanceId(0),
+        );
+        bloq.add_node(first);
+        let second = two_round_node(
+            &mut bloq,
+            ivec3(1, 0, 0),
+            ivec2(4, 0),
+            ivec2(0, 0),
+            TemplateInstanceId(1),
+        );
+        bloq.add_node(second);
+        validate_bloq_qubit_layout_for_source(&bloq, &BlockGraph::new())
+            .expect("the shared qubit is used in different rounds");
+
+        // The same pair with the second node's rounds swapped shares round 0.
+        let mut bloq = Bloq::new();
+        let first = two_round_node(
+            &mut bloq,
+            ivec3(0, 0, 0),
+            ivec2(0, 0),
+            ivec2(2, 0),
+            TemplateInstanceId(0),
+        );
+        bloq.add_node(first);
+        let second = two_round_node(
+            &mut bloq,
+            ivec3(1, 0, 0),
+            ivec2(0, 0),
+            ivec2(4, 0),
+            TemplateInstanceId(1),
+        );
+        bloq.add_node(second);
+        let error = validate_bloq_qubit_layout_for_source(&bloq, &BlockGraph::new())
+            .expect_err("the shared qubit is used in round 0 by both");
+        assert!(matches!(
+            error,
+            CompileError::OverlappingNodeQubit { round: 0, .. }
+        ));
     }
 
     #[test]
@@ -886,7 +1228,7 @@ mod tests {
             .expect_err("distant walking blocks do not justify overlapping qubits");
 
         assert!(
-            error.to_string().contains("overlapping physical qubit"),
+            error.to_string().contains("both use physical qubit"),
             "{error}"
         );
     }
@@ -924,7 +1266,7 @@ mod tests {
         let error = validate_bloq_qubit_layout_for_source(&bloq, &source)
             .expect_err("parallel overlapping nodes in a region body must be rejected");
         assert!(
-            error.to_string().contains("overlapping physical qubit"),
+            error.to_string().contains("both use physical qubit"),
             "{error}"
         );
     }
@@ -988,6 +1330,68 @@ mod tests {
 
         let error = validate_bloq_qubit_layout_for_source(&bloq, &BlockGraph::new())
             .expect_err("a region and sibling quantum node cannot overlap concurrently");
-        assert!(error.to_string().contains("overlapping physical qubit"));
+        assert!(error.to_string().contains("both use physical qubit"));
+    }
+
+    #[test]
+    fn every_gallery_entry_passes_the_round_collision_check() {
+        for item in bloq_graph::GalleryItem::iter() {
+            let graph = item.build();
+            let artifacts = crate::CompileContext::new(crate::CompileConfig::new(3))
+                .compile(&graph)
+                .unwrap_or_else(|error| panic!("{item:?} does not compile: {error}"));
+            validate_bloq_qubit_layout_for_source(&artifacts.bloq, &graph)
+                .unwrap_or_else(|error| panic!("{item:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn a_repeat_after_a_measurement_without_a_tick_stays_in_that_round() {
+        // Node 0 measures (0, 0), then repeats a body on (6, 0) with no Tick,
+        // so (6, 0) is used in round 0. Node 1 uses (6, 0) in round 0 too.
+        let mut bloq = Bloq::new();
+        let mut circuit = CoordCircuit::new();
+        circuit.do_gate(GateType::H, [ivec2(0, 0)]).unwrap();
+        circuit.measure(bloq_circuit::PauliBasis::Z, [ivec2(0, 0)]);
+        let mut body = CoordCircuit::new();
+        body.do_gate(GateType::X, [ivec2(6, 0)]).unwrap();
+        let body_ops = body.body(body.entry_body()).unwrap().clone();
+        let body_id = circuit.add_body(body_ops);
+        circuit.push_repeat(body_id, 2);
+        let template = bloq.add_template(BloqTemplate::new(circuit));
+        let mut node = BloqNode::from_members(vec![SourceBlockRef {
+            pos: ivec3(0, 0, 0),
+        }]);
+        node.expect_quantum_mut()
+            .instances
+            .push(TemplateInstance::new(
+                TemplateInstanceId(0),
+                template,
+                ivec2(0, 0),
+            ));
+        bloq.add_node(node);
+        let other = {
+            let mut circuit = CoordCircuit::new();
+            circuit.do_gate(GateType::Z, [ivec2(6, 0)]).unwrap();
+            let template = bloq.add_template(BloqTemplate::new(circuit));
+            let mut node = BloqNode::from_members(vec![SourceBlockRef {
+                pos: ivec3(1, 0, 0),
+            }]);
+            node.expect_quantum_mut()
+                .instances
+                .push(TemplateInstance::new(
+                    TemplateInstanceId(1),
+                    template,
+                    ivec2(0, 0),
+                ));
+            node
+        };
+        bloq.add_node(other);
+        let error = validate_bloq_qubit_layout_for_source(&bloq, &BlockGraph::new())
+            .expect_err("both use (6, 0) in round 0");
+        assert!(matches!(
+            error,
+            CompileError::OverlappingNodeQubit { round: 0, qubit, .. } if qubit == ivec2(6, 0)
+        ));
     }
 }
