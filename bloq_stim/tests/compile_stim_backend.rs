@@ -950,3 +950,64 @@ fn spatial_hadamard_undetectable_distance_d7() {
 // (`cz`, `spatial_hadamard`) are the exception in the other direction: the wall
 // is not distance preserving, and they pin the measured weights the corpus
 // carries instead.
+
+/// The physical qubits that a gate of the circuit acts on, and its moments
+/// (TICK instructions).
+fn qubits_and_moments(circuit: &Circuit) -> (usize, usize) {
+    let mut qubits = std::collections::BTreeSet::new();
+    let mut moments = 0;
+    for item in &circuit.flattened() {
+        let CircuitItem::Instruction(instruction) = item else {
+            panic!("a flattened circuit has no repeat block");
+        };
+        if instruction.name() == "TICK" {
+            moments += 1;
+        }
+        qubits.extend(
+            instruction
+                .targets()
+                .iter()
+                .filter_map(|target| target.qubit_value()),
+        );
+    }
+    (qubits.len(), moments)
+}
+
+/// The walk of axial full steps `[U]` against the diagonal walk that moves the
+/// patch by the same cell: the slow slide `[UR,UL]`, which is also the walk
+/// without a step word. The physical qubits and the moments of the whole
+/// block are counted on the compiled circuits; the savings are the numbers
+/// that `docs/circuit-constructions.md` states.
+#[test]
+fn axial_full_steps_use_fewer_qubits_and_moments_than_the_slow_slide() {
+    // (distance, qubits saved, moments saved)
+    for (distance, saved_qubits, saved_moments) in [(3, 7, 20), (5, 14, 24), (7, 21, 32)] {
+        for kind in ["ZXZ", "ZXX", "XZZ", "XZX"] {
+            let walk = |modifiers: &str| {
+                let blog = format!("BLOG 1.0\n0: walk {kind} [0,0,0] -> [0,1,1] {modifiers}\n");
+                let graph = bloq_graph::parse_blog_to_graph(&blog).expect(modifiers);
+                let program = make_context(distance)
+                    .compile(&graph)
+                    .expect(modifiers)
+                    .bloq;
+                emit_bloq_stim(&program)
+                    .expect(modifiers)
+                    .parse::<Circuit>()
+                    .expect(modifiers)
+            };
+            let slow = walk("steps=[UR,UL]");
+            assert_eq!(
+                slow,
+                walk(""),
+                "{kind} d{distance}: the default is the slow slide"
+            );
+            let (slow_qubits, slow_moments) = qubits_and_moments(&slow);
+            let (axial_qubits, axial_moments) = qubits_and_moments(&walk("steps=[U]"));
+            assert_eq!(
+                (slow_qubits - axial_qubits, slow_moments - axial_moments),
+                (saved_qubits, saved_moments),
+                "{kind} d{distance}"
+            );
+        }
+    }
+}

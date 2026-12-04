@@ -21,10 +21,12 @@
 //! and Z are exchanged throughout.
 //!
 //! A four-qubit check is a bulk check and a two-qubit check is a boundary
-//! check. The CX moments of a check follow from where the check sits: its
-//! line orthogonal to the motion, counted from the trailing boundary, its
-//! line parallel to the motion, counted from the `L` boundary, and its
-//! basis. On the lines of bulk checks next to the leading and trailing
+//! check. The number of bulk checks and of boundary checks in each line grows
+//! with the code distance `d`, while each bulk check keeps four data qubits
+//! and each boundary check two. The CX moments of a check follow from where
+//! the check sits: its line orthogonal to the motion, counted from the
+//! trailing boundary, its line parallel to the motion, counted from the `L`
+//! boundary, and its basis. On the lines of bulk checks next to the leading and trailing
 //! boundaries the basis alternates from check to check, so each place there
 //! holds an X check in one round and a Z check in the next, and the same
 //! rule serves both rounds.
@@ -163,7 +165,8 @@ const fn left(up_left: u8, down_left: u8) -> CornerMoments {
     [Some(up_left), None, Some(down_left), None]
 }
 
-/// Number of CX moments of the round for distance five and above.
+/// Number of CX moments of the round for distance five and above. Distance
+/// three has a round of one moment less, [`DISTANCE_THREE_MOMENTS`].
 const SLIDING_MOMENTS: u8 = 6;
 
 /// CX moments of one check in the six-moment round, for distance five and
@@ -287,6 +290,17 @@ const fn leading_boundary_moments(line: ParallelLine) -> CornerMoments {
 }
 
 /// Number of CX moments of the round at distance three.
+///
+/// The round of five moments is used only at distance three, where its flow
+/// checks and the distance tests pass. Whether a round of five moments
+/// exists at distance five or more is not known.
+///
+/// Against the slow slide `[UR,UL]` that moves the patch by the same cell,
+/// the walk `[U]` of one block uses 7 fewer qubits and 20 fewer moments at
+/// distance three, 14 fewer qubits and 24 fewer moments at distance five, and
+/// 21 fewer qubits and 32 fewer moments at distance seven. The test
+/// `axial_full_steps_use_fewer_qubits_and_moments_than_the_slow_slide`
+/// computes them from the compiled circuits.
 const DISTANCE_THREE_MOMENTS: u8 = 5;
 
 /// CX moments of one check in the round at distance three.
@@ -483,6 +497,8 @@ impl FullStepLayout {
         }
     }
 
+    /// Five moments at distance three and six above. The saved moment appears
+    /// to be possible only at distance three, see [`DISTANCE_THREE_MOMENTS`].
     fn moment_count(&self) -> u8 {
         if self.distance == 3 {
             DISTANCE_THREE_MOMENTS
