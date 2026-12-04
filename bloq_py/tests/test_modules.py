@@ -168,3 +168,16 @@ def test_classical_binding_prunes_only_unused_inputs_after_roundtrip(consumer):
     if not consumer:
         assert graph.to_text() == canonical
         bloq.compile(graph, distance=3).validate()
+
+
+def test_register_shift_example_places_two_definitions_three_times():
+    graph = runpy.run_path(
+        str(Path(__file__).parents[1] / "examples" / "register_shift.py")
+    )["build_graph"]()
+    text = graph.to_text()
+    assert set(graph.module_names) == {"SlideLine", "WiggleLine", "main"}
+    assert text.count(": WiggleLine @") == 2
+    assert text.count(": SlideLine @") == 1
+    # Two patches in each line: four wiggle walks and two slide walks.
+    assert text.count("walk ZXZ") == 6
+    bloq.compile(graph, distance=3).validate()
