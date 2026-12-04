@@ -495,13 +495,13 @@ impl From<InvalidDistance> for CompileError {
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum WalkError {
-    /// The walk's step word is valid, with a letter the step compiler does
-    /// not build yet.
+    /// The walk's step word is valid, with both kinds of step, which the
+    /// step compiler does not build yet.
     #[error(
-        "the step word is valid, but it has the axial full step {step} and this compiler builds only words of diagonal half steps so far"
+        "the step word is valid, but it mixes diagonal half steps with the axial full step {step} and this compiler builds only words of one kind of step so far"
     )]
     UnsupportedStep {
-        /// Unsupported letter.
+        /// First axial full step of the word.
         step: bloq_graph::StepLetter,
     },
     /// The step word does not end at the cell of its walk at this distance.
