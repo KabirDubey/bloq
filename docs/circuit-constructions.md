@@ -482,7 +482,9 @@ line of data qubits ahead of the patch, measures every check of the old and of
 the new patch with six CNOT moments (five at $d=3$), and measures the trailing
 line of data qubits. The check basis at a measure qubit stays fixed, so two
 rounds alternate. A four-qubit check is a bulk check and a two-qubit check is
-a boundary check. In both rounds a bulk check visits its data in an order set
+a boundary check; the number of bulk checks and of boundary checks in each
+line grows with $d$, while each bulk check keeps four data qubits and each
+boundary check two. In both rounds a bulk check visits its data in an order set
 by its basis and by the parity of its position, counted orthogonal to the
 motion. The checks next to the four boundaries use other orders:
 
@@ -498,6 +500,14 @@ motion. The checks next to the four boundaries use other orders:
 The measured trailing data qubit of the middle line carries the logical
 parity parallel to the motion; the line of checks the other middle line
 crosses carries the orthogonal one.
+
+The shorter round of five moments is used only at $d=3$. Whether a round of
+five moments exists at $d \ge 5$ is not known. Against the slow slide
+`[UR,UL]`, which moves the patch by the
+same cell, one walk block `[U]` uses 7 fewer qubits and 20 fewer moments at
+$d=3$, 14 fewer qubits and 24 fewer moments at $d=5$, and 21 fewer qubits and 32
+fewer moments at $d=7$. These counts are the physical qubits and the moments of
+the compiled circuit of the block.
 
 Temporal pipes attach at the start and end. An exposed endpoint provides
 preparation or readout. The examples display one elementary round of the
