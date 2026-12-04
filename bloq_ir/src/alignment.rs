@@ -212,6 +212,9 @@ struct LaneSlice {
     qubits: Arc<FxSet<IVec2>>,
     anchor: Anchor,
     rank: usize,
+    layer: i64,
+    /// Serial batch within the source layer, counted over the whole schedule.
+    batch: usize,
 }
 
 impl LaneSlice {
@@ -234,16 +237,36 @@ impl LaneSlice {
     }
 }
 
-/// Align raw node moments into deterministic concurrent layer batches.
+/// Align raw node moments into one deterministic schedule, shown by source layer.
 ///
 /// Timeline-bearing nodes are cut after the cumulative logical-round ends in
 /// [`QuantumTimeline::layer_round_ends`]. Nodes without a timeline stay whole
 /// at [`crate::BloqNode::layer`], except a temporal-Hadamard seam (and seam
 /// waits beside it), which is displayed on its lower/source block layer.
-/// Within a layer, qubit overlap or causal reachability forces separate serial
-/// batches; compatible lanes in one batch fold by decreasing length, using a
-/// shortest-common-supersequence alignment for each pair of moment-kind
-/// sequences.
+///
+/// Source layers no longer run one after another. Slices keep the order of
+/// source layer, serial batch, decreasing length and emit rank. Each slice
+/// starts after the last slot of every earlier slice that conflicts with it,
+/// that is, shares a qubit or a graph path (`slices_conflict`), and folds into
+/// the slots from there with a shortest-common-supersequence alignment. Thus a
+/// slice of a later layer runs beside a long slice of an earlier layer when
+/// they do not conflict. A slice with an end anchor (no incoming quantum edge,
+/// or the last slice of a timeline node) then moves its moments to the latest
+/// compatible slots before the first slot of its earliest later conflicting
+/// slice, but not past the end of the slices of its own serial batch. It adds
+/// no slot and never makes the slice span more slots. When the moves of single
+/// moments would, the slice moves as one block instead.
+///
+/// A slice folds into the slots after its start by a pairwise dynamic
+/// programming match. Its table has `(slots + 1) * (moments + 1)` cells, at
+/// most 4 Mi. When the slots after the start need a larger table, the match
+/// uses only the first of them (at most twice the moments of the slice), and
+/// the slice cannot share the later slots. A slice that fits the table alone
+/// is never refused.
+///
+/// A slot is shown on the highest source layer of its entries and never below
+/// the layer of the slot before it. Equal neighbouring layers form one layer.
+/// A source layer whose lanes have no moment returns a layer with no slot.
 ///
 /// # Errors
 ///
@@ -329,6 +352,8 @@ pub fn align_moment_lanes(
                         qubits: Arc::clone(&qubits),
                         anchor,
                         rank,
+                        layer,
+                        batch: 0,
                     });
                 }
             }
@@ -341,6 +366,8 @@ pub fn align_moment_lanes(
                     qubits,
                     anchor: if incoming { Anchor::Start } else { Anchor::End },
                     rank,
+                    layer: base_layer,
+                    batch: 0,
                 });
             }
         }
@@ -383,20 +410,26 @@ pub fn align_moment_lanes(
         }
     }
 
-    by_layer
-        .into_iter()
-        .map(|(layer, mut slices)| {
-            slices.sort_unstable_by_key(|slice| slice.rank);
-            let slots = partition_batches(graph, slices, &mut scratch)
-                .into_iter()
-                .map(align_batch)
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .flatten()
-                .collect();
-            Ok(AlignedLayer { layer, slots })
-        })
-        .collect()
+    let empty_layers: Vec<i64> = by_layer
+        .iter()
+        .filter(|(_, slices)| slices.iter().all(|slice| slice.range.is_empty()))
+        .map(|(&layer, _)| layer)
+        .collect();
+    let mut layers = schedule(graph, &order, by_layer, &mut scratch)?;
+    // A layer that holds no moment at all keeps its place, with no slot.
+    for layer in empty_layers {
+        let index = layers.partition_point(|shown| shown.layer < layer);
+        if layers.get(index).is_none_or(|shown| shown.layer != layer) {
+            layers.insert(
+                index,
+                AlignedLayer {
+                    layer,
+                    slots: Vec::new(),
+                },
+            );
+        }
+    }
+    Ok(layers)
 }
 
 fn timeline_ranges(
@@ -472,34 +505,354 @@ fn slices_conflict(
         || graph.has_path_with_scratch(left.node, right.node, scratch)
 }
 
-fn align_batch(mut slices: Vec<LaneSlice>) -> Result<Vec<AlignedSlot>, MomentAlignmentError> {
-    slices.sort_unstable_by_key(|slice| (Reverse(slice.len()), slice.rank));
-    let mut slices = slices.into_iter();
-    let first = slices.next().expect("a batch has at least one lane");
-    let mut slots = first.slots();
-    for slice in slices {
-        let mut lane = slice.slots();
-        if slice.anchor == Anchor::End {
-            slots.reverse();
-            lane.reverse();
-            slots = align_from_start(&slots, &lane)?;
-            slots.reverse();
+/// Slot ids stay valid when a later slice inserts slots before them. A
+/// `Boundary` is the point right after the slot with that id, or the start.
+type Boundary = Option<usize>;
+
+#[derive(Default)]
+struct Timeline {
+    slots: Vec<AlignedSlot>,
+    ids: Vec<usize>,
+    position: Vec<usize>,
+    next_id: usize,
+}
+
+impl Timeline {
+    fn index_of(&self, boundary: Boundary) -> usize {
+        boundary.map_or(0, |id| self.position[id] + 1)
+    }
+
+    fn later(&self, left: Boundary, right: Boundary) -> Boundary {
+        if self.index_of(left) >= self.index_of(right) {
+            left
         } else {
-            slots = align_from_start(&slots, &lane)?;
+            right
         }
     }
+
+    /// Fold a slice into the slots from `start` with the shortest common
+    /// supersequence. Returns the id of the slot of each moment of the slice.
+    fn fold_from(
+        &mut self,
+        start: usize,
+        slice: &LaneSlice,
+    ) -> Result<Vec<usize>, MomentAlignmentError> {
+        let lane = slice.slots();
+        let tail = self.slots.len() - start;
+        // The pair table is bounded. A tail that does not fit is cut to the
+        // slots that fit the table, and to twice the slice. Slots beyond the cut
+        // take no part in the match, so the slice may not share them. The cut
+        // never refuses a slice that fits the table alone.
+        let fits = (tail + 1).saturating_mul(lane.len() + 1) <= MAX_ALIGNMENT_CELLS;
+        let window = if fits {
+            tail
+        } else {
+            let budget = (MAX_ALIGNMENT_CELLS / (lane.len() + 1)).saturating_sub(1);
+            tail.min(2 * lane.len()).min(budget)
+        };
+        let merged = merge_aligned(&self.slots[start..start + window], &lane)?;
+        let mut ids = vec![None; merged.slots.len()];
+        for (old, &new) in merged.left.iter().enumerate() {
+            ids[new] = Some(self.ids[start + old]);
+        }
+        let ids: Vec<usize> = ids
+            .into_iter()
+            .map(|id| {
+                id.unwrap_or_else(|| {
+                    self.next_id += 1;
+                    self.next_id - 1
+                })
+            })
+            .collect();
+        let placed = merged.right.iter().map(|&index| ids[index]).collect();
+        self.slots.splice(start..start + window, merged.slots);
+        self.ids.splice(start..start + window, ids);
+        self.position.resize(self.next_id, 0);
+        for (index, &id) in self.ids.iter().enumerate().skip(start) {
+            self.position[id] = index;
+        }
+        Ok(placed)
+    }
+}
+
+/// Place every slice at the first slot that its conflicts allow, then move the
+/// slices with an end anchor as late as their deadline allows.
+///
+/// Slices keep the order of the earlier layer-major emission: source layer,
+/// then serial batch, then decreasing length, then emit rank. A slice conflicts
+/// with another when they share a qubit or a graph path joins their nodes
+/// ([`slices_conflict`]). Each slice starts after the last slot of every
+/// conflicting slice before it in that order. Slices that do not conflict
+/// share slots by the shortest common supersequence, as before.
+fn schedule(
+    graph: &SubGraph,
+    order: &[BloqNodeId],
+    by_layer: BTreeMap<i64, Vec<LaneSlice>>,
+    scratch: &mut crate::PathScratch,
+) -> Result<Vec<AlignedLayer>, MomentAlignmentError> {
+    let mut slices = Vec::new();
+    let mut batch_count = 0;
+    for (_, mut layer_slices) in by_layer {
+        layer_slices.sort_unstable_by_key(|slice| slice.rank);
+        for mut batch in partition_batches(graph, layer_slices, scratch) {
+            batch.sort_unstable_by_key(|slice| (Reverse(slice.len()), slice.rank));
+            for slice in &mut batch {
+                slice.batch = batch_count;
+            }
+            batch_count += 1;
+            slices.extend(batch);
+        }
+    }
+
+    // Lane nodes that reach a lane node through nodes without a lane. A graph
+    // path between two lanes always starts with one of these direct links.
+    // A node without any moment holds no slot, so a path passes through it.
+    let lane_nodes: FxSet<_> = slices
+        .iter()
+        .filter(|slice| !slice.range.is_empty())
+        .map(|slice| slice.node)
+        .collect();
+    let mut through = FxMap::<BloqNodeId, Vec<BloqNodeId>>::default();
+    let mut preds = FxMap::<BloqNodeId, Vec<BloqNodeId>>::default();
+    let mut succs = FxMap::<BloqNodeId, Vec<BloqNodeId>>::default();
+    for &node in order {
+        let mut found = Vec::new();
+        for edge in graph.incoming(node) {
+            if lane_nodes.contains(&edge.source) {
+                found.push(edge.source);
+            } else if let Some(more) = through.get(&edge.source) {
+                found.extend(more.iter().copied());
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        if lane_nodes.contains(&node) {
+            for &pred in &found {
+                succs.entry(pred).or_default().push(node);
+            }
+            preds.insert(node, found);
+        } else {
+            through.insert(node, found);
+        }
+    }
+
+    let mut timeline = Timeline::default();
+    let mut last_on_qubit = FxMap::<IVec2, Boundary>::default();
+    let mut node_finish = FxMap::<BloqNodeId, Boundary>::default();
+    let mut moment_ids = Vec::with_capacity(slices.len());
+    for slice in &slices {
+        if slice.range.is_empty() {
+            moment_ids.push(Vec::new());
+            continue;
+        }
+        let mut start = 0;
+        for qubit in slice.qubits.iter() {
+            if let Some(&boundary) = last_on_qubit.get(qubit) {
+                start = start.max(timeline.index_of(boundary));
+            }
+        }
+        for pred in preds.get(&slice.node).into_iter().flatten() {
+            if let Some(&boundary) = node_finish.get(pred) {
+                start = start.max(timeline.index_of(boundary));
+            }
+        }
+        let ids = timeline.fold_from(start, slice)?;
+        let finish = ids.last().copied();
+        for &qubit in slice.qubits.iter() {
+            last_on_qubit.insert(qubit, finish);
+        }
+        let merged = match node_finish.get(&slice.node) {
+            Some(&old) => timeline.later(old, finish),
+            None => finish,
+        };
+        node_finish.insert(slice.node, merged);
+        moment_ids.push(ids);
+    }
+
+    // From here the number of slots is fixed. Slot indices are plain.
+    let mut places: Vec<Vec<usize>> = moment_ids
+        .iter()
+        .map(|ids| ids.iter().map(|&id| timeline.position[id]).collect())
+        .collect();
+    let mut slots = std::mem::take(&mut timeline.slots);
+    let kinds: FxMap<_, _> = slices
+        .iter()
+        .map(|slice| (slice.node, Arc::clone(&slice.moments)))
+        .collect();
+    let slot_kind = |slot: &AlignedSlot| {
+        slot.entries
+            .iter()
+            .find_map(|entry| kinds[&entry.node][entry.moment])
+    };
+
+    // Second pass, for the slices with an end anchor, in reverse order so that
+    // an end anchored successor has already moved when its predecessor looks at it.
+    let mut by_qubit = FxMap::<IVec2, Vec<usize>>::default();
+    let mut by_node = FxMap::<BloqNodeId, Vec<usize>>::default();
+    for (index, slice) in slices
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.range.is_empty())
+    {
+        for &qubit in slice.qubits.iter() {
+            by_qubit.entry(qubit).or_default().push(index);
+        }
+        by_node.entry(slice.node).or_default().push(index);
+    }
+    for index in (0..slices.len()).rev() {
+        let slice = &slices[index];
+        if slice.anchor != Anchor::End || slice.range.is_empty() {
+            continue;
+        }
+        // The deadline is the first slot of the earliest later conflicting slice.
+        let mut deadline = None::<usize>;
+        let mut note = |other: usize, places: &[Vec<usize>]| {
+            if other > index
+                && let Some(&first) = places[other].first()
+            {
+                deadline = Some(deadline.map_or(first, |current| current.min(first)));
+            }
+        };
+        for qubit in slice.qubits.iter() {
+            for &other in &by_qubit[qubit] {
+                note(other, &places);
+            }
+        }
+        for succ in succs.get(&slice.node).into_iter().flatten() {
+            for &other in by_node.get(succ).into_iter().flatten() {
+                note(other, &places);
+            }
+        }
+        // The deadline never passes the end of the slices of its serial batch.
+        // A lane thus stays within the window that it had before, and a later
+        // batch of the same layer does not stretch it.
+        let layer_end = slices
+            .iter()
+            .zip(&places)
+            .filter(|(other, _)| other.batch == slice.batch)
+            .filter_map(|(_, moved)| moved.last().map(|last| last + 1))
+            .max()
+            .unwrap_or(0);
+        let deadline = deadline.map_or(layer_end, |found| found.min(layer_end));
+        let Some(&last) = places[index].last() else {
+            continue;
+        };
+        let own = |entry: &AlignedMomentRef| {
+            entry.node == slice.node && slice.range.contains(&entry.moment)
+        };
+        // The kind that the other lanes hold in a slot.
+        let others = |place: usize| {
+            slots[place]
+                .entries
+                .iter()
+                .filter(|entry| !own(entry))
+                .find_map(|entry| kinds[&entry.node][entry.moment])
+        };
+        // First try each moment alone, from the last, to the latest compatible
+        // slot before the next moment. This right aligns the lane.
+        let mut targets = places[index].clone();
+        let mut upper = deadline;
+        for moment in (0..slice.len()).rev() {
+            let kind = slice.moments[slice.range.start + moment];
+            if let Some(target) = (targets[moment] + 1..upper)
+                .rev()
+                .find(|&candidate| compatible(others(candidate), kind))
+            {
+                targets[moment] = target;
+            }
+            upper = targets[moment];
+        }
+        // That may stretch the lane. Then shift the lane as one block by the
+        // largest offset that every moment fits, so that it stays as long.
+        let span = |places: &[usize]| places[places.len() - 1] - places[0];
+        if span(&targets) > span(&places[index]) {
+            let offset = (1..deadline.saturating_sub(last))
+                .rev()
+                .find(|&offset| {
+                    places[index].iter().enumerate().all(|(moment, &place)| {
+                        let kind = slice.moments[slice.range.start + moment];
+                        compatible(others(place + offset), kind)
+                    })
+                })
+                .unwrap_or(0);
+            targets = places[index].iter().map(|&place| place + offset).collect();
+        }
+        for moment in (0..slice.len()).rev() {
+            let current = places[index][moment];
+            if targets[moment] != current {
+                let entry = AlignedMomentRef {
+                    node: slice.node,
+                    moment: slice.range.start + moment,
+                };
+                slots[current].entries.retain(|other| *other != entry);
+                slots[targets[moment]].entries.push(entry);
+                places[index][moment] = targets[moment];
+            }
+        }
+    }
+
+    // Slots that lost their last entry were idle for every lane. Drop them,
+    // and recompute the kinds of the rest.
+    slots.retain(|slot| !slot.entries.is_empty());
     for slot in &mut slots {
         slot.entries
             .sort_unstable_by_key(|entry| (entry.node, entry.moment));
+        slot.kind = slot_kind(slot);
     }
-    Ok(slots)
+
+    // A slot is shown on the highest source layer of its entries, and never on
+    // a lower layer than the slot before it. Equal neighbours form one layer.
+    let mut layer_of = FxMap::<BloqNodeId, Vec<i64>>::default();
+    for slice in &slices {
+        let layers = layer_of
+            .entry(slice.node)
+            .or_insert_with(|| vec![slice.layer; slice.moments.len()]);
+        layers[slice.range.clone()].fill(slice.layer);
+    }
+    let mut layers: Vec<AlignedLayer> = Vec::new();
+    let mut floor = i64::MIN;
+    for slot in slots {
+        let highest = slot
+            .entries
+            .iter()
+            .map(|entry| layer_of[&entry.node][entry.moment])
+            .max()
+            .expect("a slot has at least one entry");
+        floor = floor.max(highest);
+        match layers.last_mut() {
+            Some(last) if last.layer == floor => last.slots.push(slot),
+            _ => layers.push(AlignedLayer {
+                layer: floor,
+                slots: vec![slot],
+            }),
+        }
+    }
+    Ok(layers)
 }
 
+const MAX_ALIGNMENT_CELLS: usize = 4 * 1024 * 1024;
+
+/// A merged slot sequence and where each input slot went.
+struct Merged {
+    slots: Vec<AlignedSlot>,
+    /// Output index of each left slot.
+    left: Vec<usize>,
+    /// Output index of each right slot.
+    right: Vec<usize>,
+}
+
+#[cfg(test)]
 fn align_from_start(
     left: &[AlignedSlot],
     right: &[AlignedSlot],
 ) -> Result<Vec<AlignedSlot>, MomentAlignmentError> {
-    const MAX_ALIGNMENT_CELLS: usize = 4 * 1024 * 1024;
+    merge_aligned(left, right).map(|merged| merged.slots)
+}
+
+fn merge_aligned(
+    left: &[AlignedSlot],
+    right: &[AlignedSlot],
+) -> Result<Merged, MomentAlignmentError> {
     let width = right
         .len()
         .checked_add(1)
@@ -537,26 +890,42 @@ fn align_from_start(
     }
 
     let mut out = Vec::with_capacity(costs[0]);
+    let mut left_map = Vec::with_capacity(left.len());
+    let mut right_map = Vec::with_capacity(right.len());
     let (mut i, mut j) = (0, 0);
     while i < left.len() && j < right.len() {
         let best = costs[at(i, j)];
         if compatible(left[i].kind, right[j].kind) && costs[at(i + 1, j + 1)] + 1 == best {
+            left_map.push(out.len());
+            right_map.push(out.len());
             out.push(merge_slots(&left[i], &right[j]));
             i += 1;
             j += 1;
         } else if costs[at(i, j + 1)] <= costs[at(i + 1, j)] {
             // On an equal-cost choice, place the new lane first: Start lanes
             // take the earliest optimal match. End lanes run this in reverse.
+            right_map.push(out.len());
             out.push(right[j].clone());
             j += 1;
         } else {
+            left_map.push(out.len());
             out.push(left[i].clone());
             i += 1;
         }
     }
-    out.extend_from_slice(&left[i..]);
-    out.extend_from_slice(&right[j..]);
-    Ok(out)
+    for slot in &left[i..] {
+        left_map.push(out.len());
+        out.push(slot.clone());
+    }
+    for slot in &right[j..] {
+        right_map.push(out.len());
+        out.push(slot.clone());
+    }
+    Ok(Merged {
+        slots: out,
+        left: left_map,
+        right: right_map,
+    })
 }
 
 fn compatible(left: Option<MomentKind>, right: Option<MomentKind>) -> bool {
@@ -998,5 +1367,254 @@ mod tests {
         .unwrap();
 
         assert_eq!(aligned[0].slots.len(), 2);
+    }
+
+    fn flat(aligned: &[AlignedLayer]) -> Vec<AlignedSlot> {
+        aligned
+            .iter()
+            .flat_map(|layer| layer.slots.iter().cloned())
+            .collect()
+    }
+
+    fn lane_on(node: BloqNodeId, moments: Vec<Option<MomentKind>>, xs: &[i32]) -> MomentLane {
+        MomentLane {
+            node,
+            moments,
+            qubits: xs.iter().map(|&x| ivec2(x, 0)).collect(),
+        }
+    }
+
+    #[test]
+    fn later_layer_lane_with_free_qubits_starts_while_an_earlier_long_lane_runs() {
+        let mut graph = SubGraph::new();
+        let long = add_node(&mut graph, 0, 0);
+        let first = add_node(&mut graph, 1, 0);
+        let second = add_node(&mut graph, 2, 1);
+        graph.add_edge(first, second, BloqEdge::quantum(Vec::new()));
+
+        let aligned = align_moment_lanes(
+            &graph,
+            vec![
+                lane(long, rounds(5), 0),
+                lane(first, rounds(2), 1),
+                lane(second, rounds(2), 2),
+            ],
+        )
+        .unwrap();
+        let slots = flat(&aligned);
+
+        assert_eq!(slots.len(), 15);
+        assert_eq!(positions(&slots, long), (0..15).collect::<Vec<_>>());
+        assert_eq!(positions(&slots, first), (0..6).collect::<Vec<_>>());
+        assert_eq!(positions(&slots, second), (6..12).collect::<Vec<_>>());
+        let layers: Vec<_> = aligned.iter().map(|layer| layer.layer).collect();
+        assert_eq!(layers, vec![0, 2]);
+        // A slot shows its highest source layer, so the slots beside the second
+        // lane are on layer 2 and the layers never decrease.
+        assert_eq!(aligned[0].slots.len(), 6);
+    }
+
+    #[test]
+    fn a_shared_qubit_makes_a_later_layer_lane_wait_for_the_earlier_one() {
+        let mut graph = SubGraph::new();
+        let long = add_node(&mut graph, 0, 0);
+        let other = add_node(&mut graph, 1, 0);
+        let later = add_node(&mut graph, 2, 1);
+        graph.add_edge(other, later, BloqEdge::quantum(Vec::new()));
+
+        let aligned = align_moment_lanes(
+            &graph,
+            vec![
+                lane(long, rounds(5), 0),
+                lane(other, rounds(2), 1),
+                // Shares qubit 0 with the long lane, which no graph path joins.
+                lane_on(later, rounds(2), &[0, 2]),
+            ],
+        )
+        .unwrap();
+        let slots = flat(&aligned);
+
+        assert_eq!(positions(&slots, long), (0..15).collect::<Vec<_>>());
+        assert_eq!(positions(&slots, later)[0], 15);
+        assert_eq!(slots.len(), 21);
+    }
+
+    #[test]
+    fn a_walk_ends_before_an_unrelated_node_that_holds_its_transit_qubit() {
+        let mut graph = SubGraph::new();
+        let walk = add_node(&mut graph, 0, 1);
+        let holder = add_node(&mut graph, 5, 3);
+        let beside = add_node(&mut graph, 9, 1);
+
+        // No graph path joins the walk and the holder. The transit qubit 5 is
+        // in both footprints, and only the shared qubit orders them.
+        let aligned = align_moment_lanes(
+            &graph,
+            vec![
+                lane_on(walk, rounds(3), &[0, 5]),
+                lane_on(holder, rounds(1), &[5]),
+                lane(beside, rounds(1), 9),
+            ],
+        )
+        .unwrap();
+        let slots = flat(&aligned);
+
+        assert!(positions(&slots, walk).last() < positions(&slots, holder).first());
+        // The unrelated lane has an end anchor, so it ends with the walk of its layer.
+        assert_eq!(positions(&slots, beside), vec![6, 7, 8]);
+    }
+
+    #[test]
+    fn a_new_patch_that_joins_a_later_merge_ends_in_the_slot_before_the_merge() {
+        let mut graph = SubGraph::new();
+        let long = add_node(&mut graph, 0, 0);
+        let patch = add_node(&mut graph, 3, 0);
+        let merge = add_node(&mut graph, 1, 1);
+        graph.add_edge(long, merge, BloqEdge::quantum(Vec::new()));
+        graph.add_edge(patch, merge, BloqEdge::quantum(Vec::new()));
+
+        let aligned = align_moment_lanes(
+            &graph,
+            vec![
+                lane(long, rounds(5), 0),
+                lane(patch, rounds(1), 3),
+                lane_on(merge, rounds(1), &[1]),
+            ],
+        )
+        .unwrap();
+        let slots = flat(&aligned);
+
+        assert_eq!(positions(&slots, merge), vec![15, 16, 17]);
+        assert_eq!(positions(&slots, patch), vec![12, 13, 14]);
+    }
+
+    #[test]
+    fn a_path_through_a_node_without_moments_still_orders_its_ends() {
+        let mut graph = SubGraph::new();
+        let first = add_node(&mut graph, 0, 0);
+        let empty = add_node(&mut graph, 1, 1);
+        let last = add_node(&mut graph, 2, 2);
+        graph.add_edge(first, empty, BloqEdge::Order);
+        graph.add_edge(empty, last, BloqEdge::Order);
+
+        let aligned = align_moment_lanes(
+            &graph,
+            vec![
+                lane(first, rounds(2), 0),
+                lane(empty, Vec::new(), 1),
+                lane(last, rounds(1), 2),
+            ],
+        )
+        .unwrap();
+        let slots = flat(&aligned);
+
+        assert!(positions(&slots, first).last() < positions(&slots, last).first());
+    }
+
+    #[test]
+    fn the_end_pass_does_not_move_a_lane_past_a_successor_behind_an_empty_node() {
+        let mut graph = SubGraph::new();
+        let long = add_node(&mut graph, 0, 0);
+        let first = add_node(&mut graph, 1, 0);
+        let short = add_node(&mut graph, 2, 0);
+        let empty = add_node(&mut graph, 3, 1);
+        let last = add_node(&mut graph, 4, 2);
+        graph.add_edge(first, empty, BloqEdge::Order);
+        graph.add_edge(empty, last, BloqEdge::Order);
+
+        // The last lane shares a qubit with the short lane only, so it starts
+        // early. The first lane must then stay before it.
+        let aligned = align_moment_lanes(
+            &graph,
+            vec![
+                lane(long, rounds(5), 0),
+                lane(first, rounds(1), 1),
+                lane(short, rounds(1), 2),
+                lane(empty, Vec::new(), 3),
+                lane_on(last, rounds(1), &[2, 4]),
+            ],
+        )
+        .unwrap();
+        let slots = flat(&aligned);
+
+        assert!(positions(&slots, first).last() < positions(&slots, last).first());
+    }
+
+    #[test]
+    fn two_long_lanes_of_different_layers_align_within_the_table_bound() {
+        let mut graph = SubGraph::new();
+        let first = add_node(&mut graph, 0, 0);
+        let second = add_node(&mut graph, 1, 1);
+        let moments = |count| vec![Some(MomentKind::Interaction); count];
+
+        // Each layer alone fits the table bound, so the pair must be accepted.
+        let aligned = align_moment_lanes(
+            &graph,
+            vec![
+                lane(first, moments(3000), 0),
+                lane(second, moments(2500), 1),
+            ],
+        )
+        .unwrap();
+        let slots = flat(&aligned);
+
+        assert_eq!(positions(&slots, first).len(), 3000);
+        assert_eq!(positions(&slots, second).len(), 2500);
+        assert!(slots.len() <= 5500);
+    }
+
+    #[test]
+    fn the_end_pass_moves_a_lane_as_one_block_and_never_stretches_it() {
+        let mut graph = SubGraph::new();
+        let long = add_node(&mut graph, 0, 0);
+        let short = add_node(&mut graph, 1, 0);
+        let kinds = |kinds: &[MomentKind]| kinds.iter().copied().map(Some).collect::<Vec<_>>();
+        use MomentKind::{Interaction, Measurement, Reset};
+
+        // The short lane starts in slots 0 and 1. Its last moment could move to
+        // slot 2, but its first moment cannot follow, because slot 1 holds an
+        // interaction. The lane stays in two neighbouring slots.
+        let aligned = align_moment_lanes(
+            &graph,
+            vec![
+                lane(
+                    long,
+                    kinds(&[Reset, Interaction, Interaction, Measurement, Measurement]),
+                    0,
+                ),
+                lane(short, kinds(&[Reset, Interaction]), 1),
+            ],
+        )
+        .unwrap();
+        let slots = flat(&aligned);
+
+        let places = positions(&slots, short);
+        assert_eq!(places.len(), 2);
+        assert_eq!(places[1] - places[0], 1);
+    }
+
+    #[test]
+    fn a_layer_with_only_empty_lanes_is_still_returned_in_order() {
+        let mut graph = SubGraph::new();
+        let first = add_node(&mut graph, 0, 0);
+        let empty = add_node(&mut graph, 1, 1);
+        let last = add_node(&mut graph, 2, 2);
+
+        let aligned = align_moment_lanes(
+            &graph,
+            vec![
+                lane(first, rounds(1), 0),
+                lane(empty, Vec::new(), 1),
+                // The same qubit makes this lane run after the first one.
+                lane(last, rounds(1), 0),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            aligned.iter().map(|layer| layer.layer).collect::<Vec<_>>(),
+            vec![0, 2, 4]
+        );
+        assert!(aligned[1].slots.is_empty());
     }
 }
