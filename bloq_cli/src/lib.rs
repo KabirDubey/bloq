@@ -134,7 +134,7 @@ struct CompileArgs {
     )]
     limits: Vec<commands::compile::LimitOverride>,
 
-    /// Align and merge Clifford circuit moments; each lane starts when its conflicting lanes end
+    /// Align and merge Clifford circuit moments; each lane (one node's moments and its qubits) starts when its conflicting lanes (they share a qubit or a graph path) end
     #[arg(long, help_heading = "Compile")]
     align_moments: bool,
 
@@ -246,7 +246,7 @@ struct EmitCmd {
     #[arg(long, help_heading = "Emit")]
     validate: bool,
 
-    /// Align and merge Clifford circuit moments; each lane starts when its conflicting lanes end
+    /// Align and merge Clifford circuit moments; each lane (one node's moments and its qubits) starts when its conflicting lanes (they share a qubit or a graph path) end
     #[arg(long, help_heading = "Emit")]
     align_moments: bool,
 
