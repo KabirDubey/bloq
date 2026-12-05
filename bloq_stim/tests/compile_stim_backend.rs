@@ -895,18 +895,19 @@ fn step_words_keep_the_distance_d5() {
     assert_step_words_keep_the_distance(5);
 }
 
-/// Two walks next to each other take their own qubits, whatever their words. Two
-/// walks one behind the other share a corridor only with equal words of
-/// diagonal half steps, so `U,[U]` and `[U]`, which compile to one circuit,
-/// still do not join.
+/// Two walks next to each other take their own qubits, whatever their words.
+/// Two walks one behind the other pass the graph, whatever their words. If
+/// both have axial letters the compiler keeps them as two nodes and the qubit
+/// check refuses them, naming both blocks.
 #[test]
-fn walks_of_axial_full_steps_join_no_other_walk() {
+fn axial_walks_one_behind_the_other_are_refused_and_side_by_side_compile() {
     let walks = |second_start: &str, second_end: &str, first: &str, second: &str| {
         bloq_graph::parse_blog_to_graph(&format!(
             "BLOG 1.0\n\
              0: walk ZXZ [0,0,0] -> [0,1,1] {first}\n\
              1: walk ZXZ {second_start} -> {second_end} {second}\n"
         ))
+        .expect("the graph accepts the walks")
     };
     for (first, second) in [
         ("steps=U,[U]", "step=axial"),
@@ -914,8 +915,26 @@ fn walks_of_axial_full_steps_join_no_other_walk() {
         ("steps=U,[U]", "steps=U,[U]"),
     ] {
         let behind = walks("[0,1,0]", "[0,2,1]", first, second);
-        assert!(behind.is_err(), "{first} | {second}");
-        let beside = walks("[1,0,0]", "[1,1,1]", first, second).expect("walks next to each other");
+        for distance in [3, 5] {
+            let error = make_context(distance)
+                .compile(&behind)
+                .expect_err("both walks use the line of checks between them");
+            match &error {
+                bloq_compile::CompileError::OverlappingNodeQubit {
+                    first_blocks,
+                    second_blocks,
+                    round,
+                    ..
+                } => {
+                    let blocks = [first_blocks.as_str(), second_blocks.as_str()];
+                    assert!(blocks.contains(&"[(0,0,0)]"), "{first} | {second}: {error}");
+                    assert!(blocks.contains(&"[(0,1,0)]"), "{first} | {second}: {error}");
+                    assert_eq!(*round, 1, "{first} | {second} d={distance}: {error}");
+                }
+                other => panic!("{first} | {second} d={distance}: unexpected {other:?}"),
+            }
+        }
+        let beside = walks("[1,0,0]", "[1,1,1]", first, second);
         for distance in [3, 5] {
             let program = make_context(distance).compile(&beside).unwrap().bloq;
             let circuit: Circuit = emit_bloq_stim(&program).unwrap().parse().unwrap();
