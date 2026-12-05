@@ -6,6 +6,14 @@ use thiserror::Error;
 /// Variants cover invalid configuration, unsupported or malformed blocks,
 /// observable/detector composition failures, and errors forwarded from the
 /// graph, circuit, and IR layers.
+///
+/// A message that starts with `WF-LAYOUT` comes from the compiler's check of
+/// the physical qubit layout. Three variants carry the prefix:
+/// [`OverlappingNodeQubit`](Self::OverlappingNodeQubit) (two nodes use one
+/// qubit in one round), [`LiveQubitReuse`](Self::LiveQubitReuse) (a qubit is
+/// reused while it still carries state to a consumer that has not run) and
+/// [`ConditionalRegionLivenessUnsupported`](Self::ConditionalRegionLivenessUnsupported)
+/// (the compiler cannot prove that reuse around a region is safe).
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CompileError {
