@@ -636,7 +636,7 @@ impl Assembly {
 
     /// Walks sharing a transit corridor execute in one node's common rounds.
     /// They need the same movement and the same step word, which fixes the
-    /// rounds.
+    /// rounds. Walks with axial letters never join, see `block_components`.
     /// Only registered sites participate, not imported context neighbors.
     pub(super) fn group_walking_choreography(
         &mut self,
@@ -654,6 +654,10 @@ impl Assembly {
         }
         let mut joins = Vec::new();
         for (&(position, movement, steps), (kind, variants)) in &sites {
+            // Walks with an axial full step never join, see `block_components`.
+            if steps.letters().any(bloq_graph::StepLetter::is_axial) {
+                continue;
+            }
             for offset in kind
                 .reserved_offsets()
                 .into_iter()
@@ -1558,6 +1562,26 @@ mod tests {
                     assert!(!assembly.owners.contains_key(&TemplateInstanceId(1)));
                 }
             }
+        }
+    }
+
+    /// Two walks of axial full steps with equal words stay two nodes, and two
+    /// walks of equal diagonal words join.
+    #[test]
+    fn walking_choreography_keeps_walks_of_axial_full_steps_apart_even_with_equal_words() {
+        let axial = WalkingKind::DEFAULT
+            .with_step_style(bloq_graph::WalkStepStyle::Axial)
+            .unwrap();
+        for (kind, nodes) in [(WalkingKind::DEFAULT, 1), (axial, 2)] {
+            let mut topology = GuardedTopology::new(
+                &BlockGraph::new(),
+                bloq_graph::ModuleCertificationLimits::DEFAULT,
+            )
+            .unwrap();
+            let mut assembly = walking_assembly(&[(IVec3::ZERO, kind, ONE), (IVec3::X, kind, ONE)]);
+            assembly.group_walking_choreography(&mut topology).unwrap();
+            assembly.build(&mut topology).unwrap();
+            assert_eq!(assembly.bloq.quantum_nodes().count(), nodes);
         }
     }
 

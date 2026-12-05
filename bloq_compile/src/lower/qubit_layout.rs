@@ -1313,6 +1313,49 @@ out e: data = 5
         }
     }
 
+    /// Two slides of axial full steps in one corridor use the line of checks
+    /// between the two patches in the same round, whether their words are
+    /// equal or not. Each is its own node, so the round check refuses the
+    /// pair and names both blocks. A slide of diagonal half steps to the left
+    /// of an axial slide shares no qubit with it in any round.
+    #[test]
+    fn slides_of_axial_full_steps_in_one_corridor_are_refused_naming_both_blocks() {
+        for (distance, first, second, qubit) in [
+            (3, "[R]", "[R]", ivec2(8, 2)),
+            (3, "R,[R]", "R,[R]", ivec2(8, 2)),
+            (3, "[R]", "R,[R]", ivec2(8, 2)),
+            (3, "[R]", "[UR,DR]", ivec2(8, 2)),
+            (5, "[R]", "[R]", ivec2(12, 2)),
+            (5, "R,R,[R]", "R,R,[R]", ivec2(12, 2)),
+            (5, "[R,R]", "[UR,DR]", ivec2(12, 2)),
+        ] {
+            let error = crate::compile(&two_slides_in_one_corridor(first, second), distance)
+                .expect_err(&format!("d={distance} {first} | {second} clash"));
+            match &error {
+                CompileError::OverlappingNodeQubit {
+                    first_blocks,
+                    second_blocks,
+                    qubit: clash,
+                    round,
+                    ..
+                } => {
+                    let blocks = [first_blocks.as_str(), second_blocks.as_str()];
+                    assert!(blocks.contains(&"[(0,0,1)]"), "{error}");
+                    assert!(blocks.contains(&"[(1,0,1)]"), "{error}");
+                    assert_eq!(*clash, qubit, "d={distance} {first} | {second}: {error}");
+                    assert_eq!(*round, 0, "d={distance} {first} | {second}: {error}");
+                }
+                other => panic!("d={distance} {first} | {second}: unexpected error {other:?}"),
+            }
+        }
+        for distance in [3, 5] {
+            for second in ["[R]", "R,[R]"] {
+                crate::compile(&two_slides_in_one_corridor("[UR,DR]", second), distance)
+                    .unwrap_or_else(|error| panic!("d={distance} [UR,DR] | {second}: {error}"));
+            }
+        }
+    }
+
     #[test]
     fn a_shared_qubit_in_different_rounds_is_accepted() {
         // The old whole footprint check refused this pair: both nodes touch
