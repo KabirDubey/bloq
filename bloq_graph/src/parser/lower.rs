@@ -1628,7 +1628,8 @@ mod tests {
             ))
         };
         // The graph does not look at the words. The compiler refuses a pair
-        // that uses one physical qubit in one round.
+        // of words whose letters in the same round use the same physical
+        // qubit.
         for (rear, front) in [
             ("", ""),
             ("steps=[UL,UR]", "steps=[UL,UR]"),

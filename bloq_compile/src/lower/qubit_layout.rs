@@ -375,11 +375,15 @@ fn user_round_qubits(
 /// first such round. Rounds are compared by node local index; if either node
 /// has no fixed timing, every round counts as one.
 ///
-/// When one node has more rounds than the other, each round of the longer node
-/// past the end of the shorter one is compared with the last round of the
-/// shorter one, which still holds its qubits after it ends. This also counts
-/// the ancillas of that last round, so it errs on the side of refusing. The
-/// round reported is the round of the longer node.
+/// When one node has more rounds than the other, the compiler adds no rounds
+/// to the shorter one: aligned emission only leaves it idle beside the longer
+/// one (`walking_layer_round_ends` in `lower/physical.rs`). Memory padding
+/// from `Bloq::insert_memory_rounds` is a node of the temporal layer between
+/// two block layers, so it is never in the layer of the walk. The idle patch
+/// still holds its qubits. Thus each round of the longer node past the end of
+/// the shorter one is compared with the last round of the shorter one. This
+/// also counts the ancillas of that last round, so it errs on the side of
+/// refusing. The round reported is the round of the longer node.
 ///
 /// Why the index is sound although aligned lanes can start at different
 /// moments (an `Anchor::End` lane is right aligned): emission never runs two
