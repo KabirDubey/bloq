@@ -375,6 +375,12 @@ fn user_round_qubits(
 /// first such round. Rounds are compared by node local index; if either node
 /// has no fixed timing, every round counts as one.
 ///
+/// When one node has more rounds than the other, each round of the longer node
+/// past the end of the shorter one is compared with the last round of the
+/// shorter one, which still holds its qubits after it ends. This also counts
+/// the ancillas of that last round, so it errs on the side of refusing. The
+/// round reported is the round of the longer node.
+///
 /// Why the index is sound although aligned lanes can start at different
 /// moments (an `Anchor::End` lane is right aligned): emission never runs two
 /// nodes that share a qubit at the same time. The unaligned Stim emitter
@@ -394,7 +400,12 @@ fn first_round_clash(
     let left_rounds = user_round_qubits(bloq, tables, left_key, left, collapsed)?;
     let right_rounds = user_round_qubits(bloq, tables, right_key, right, collapsed)?;
     let mut best: Option<(i32, i32, u32)> = None;
-    for (round, (left, right)) in left_rounds.iter().zip(right_rounds.iter()).enumerate() {
+    if left_rounds.is_empty() || right_rounds.is_empty() {
+        return Ok(None);
+    }
+    for round in 0..left_rounds.len().max(right_rounds.len()) {
+        let left = &left_rounds[round.min(left_rounds.len() - 1)];
+        let right = &right_rounds[round.min(right_rounds.len() - 1)];
         let (mut i, mut j) = (0, 0);
         while i < left.len() && j < right.len() {
             let (a, b) = ((left[i].x, left[i].y), (right[j].x, right[j].y));
@@ -1160,6 +1171,143 @@ out e: data = 5
                 let blocks = [first_blocks.as_str(), second_blocks.as_str()];
                 assert!(blocks.contains(&"[(0,0,1)]"), "{error}");
                 assert!(blocks.contains(&"[(0,1,1)]"), "{error}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    /// Two slides along `+x` in one layer. The first starts in the cell at
+    /// `[0, 0]` and the second in the cell next to it, so they share the
+    /// corridor between the cells. Each has its own step word.
+    fn two_slides_in_one_corridor(first: &str, second: &str) -> BlockGraph {
+        BlockGraph::from_blog_text(&format!(
+            "BLOG 1.0
+
+module main {{
+in a: data = 0
+in b: data = 1
+out c: data = 4
+out e: data = 5
+
+0: Port [0, 0, 0] <In>
+1: Port [1, 0, 0] <In>
+2: walk ZXZ [0, 0, 1] -> [1, 0, 2] steps={first}
+3: walk ZXZ [1, 0, 1] -> [2, 0, 2] steps={second}
+4: Port [1, 0, 3] <Out>
+5: Port [2, 0, 3] <Out>
+[0, 0, 0] -> +Z
+[1, 0, 0] -> +Z
+[1, 0, 2] -> +Z
+[2, 0, 2] -> +Z
+}}
+"
+        ))
+        .expect("the graph accepts two slides in one corridor, whatever their words")
+    }
+
+    /// Slides with different words that never use one qubit in one round are
+    /// accepted. The pairs below are the ones measured: `[UR,DR]` with
+    /// `[DR,UR]` at `d = 3` and `d = 5`, and at `d = 5` the default word with
+    /// a word that has a head and a tail.
+    #[test]
+    fn slides_with_different_words_in_one_corridor_are_accepted_if_no_round_clashes() {
+        for (distance, first, second) in [
+            (3, "[UR,DR]", "[DR,UR]"),
+            (3, "[DR,UR]", "[UR,DR]"),
+            (5, "[UR,DR]", "[DR,UR]"),
+            (5, "[UR,DR]", "UR,[UR,DR],DL"),
+            (5, "[UR,DR]", "DR,[UR,DR],UL"),
+        ] {
+            crate::compile(&two_slides_in_one_corridor(first, second), distance)
+                .unwrap_or_else(|error| panic!("d={distance} {first} | {second}: {error}"));
+        }
+    }
+
+    /// A slide with the default word and a slide with a head `UL` and a tail
+    /// `DR` first step back along `-x` while the other steps forward. In
+    /// round 1 both then use one qubit. No pair of different words of
+    /// diagonal half steps at `d = 3` is refused: a word has at most two extra
+    /// rounds there, which leaves no room for a head and a tail that cancel.
+    #[test]
+    fn slides_with_different_words_that_clash_in_a_round_are_refused_naming_both_blocks() {
+        let error = crate::compile(&two_slides_in_one_corridor("[UR,DR]", "UL,[UR,DR],DR"), 5)
+            .expect_err("both slides use one qubit in round 1");
+        match &error {
+            CompileError::OverlappingNodeQubit {
+                first_blocks,
+                second_blocks,
+                qubit,
+                round,
+                ..
+            } => {
+                let blocks = [first_blocks.as_str(), second_blocks.as_str()];
+                assert!(blocks.contains(&"[(0,0,1)]"), "{error}");
+                assert!(blocks.contains(&"[(1,0,1)]"), "{error}");
+                assert_eq!(*qubit, ivec2(11, 3), "{error}");
+                assert_eq!(*round, 1, "{error}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        let text = error.to_string();
+        assert!(text.contains("round 1"), "{text}");
+        // At d = 3 the same head and tail exceed the extra rounds a word may take.
+        let at_three = crate::compile(&two_slides_in_one_corridor("[UR,DR]", "UL,[UR,DR],DR"), 3)
+            .expect_err("the word is too long at d = 3");
+        assert!(
+            matches!(at_three, CompileError::WalkingConstruction(_)),
+            "{at_three}"
+        );
+        assert!(
+            at_three
+                .to_string()
+                .contains("a word may take at most 2 extra rounds"),
+            "{at_three}"
+        );
+    }
+
+    /// Two slides in adjacent rows of one layer, with different round counts.
+    /// The shorter one has 12 rounds. The longer one, with the tail `UR,DL`,
+    /// uses in round 13 a qubit that the shorter one uses in its last round.
+    /// Comparing only the rounds both nodes have accepted this pair.
+    #[test]
+    fn a_longer_node_is_checked_against_the_last_round_of_a_shorter_one() {
+        let graph = BlockGraph::from_blog_text(
+            "BLOG 1.0
+
+module main {
+in a: data = 0
+in b: data = 1
+out c: data = 4
+out e: data = 5
+
+0: Port [0, 0, 0] <In>
+1: Port [0, 1, 0] <In>
+2: walk ZXZ [0, 0, 1] -> [1, 0, 2] steps=[UR,DR],UR,DL
+3: walk ZXZ [0, 1, 1] -> [1, 1, 2] steps=[DR,UR]
+4: Port [1, 0, 3] <Out>
+5: Port [1, 1, 3] <Out>
+[0, 0, 0] -> +Z
+[0, 1, 0] -> +Z
+[1, 0, 2] -> +Z
+[1, 1, 2] -> +Z
+}
+",
+        )
+        .expect("the graph accepts the two slides");
+        let error = crate::compile(&graph, 5).expect_err("the longer slide meets the last round");
+        match &error {
+            CompileError::OverlappingNodeQubit {
+                first_blocks,
+                second_blocks,
+                qubit,
+                round,
+                ..
+            } => {
+                let blocks = [first_blocks.as_str(), second_blocks.as_str()];
+                assert!(blocks.contains(&"[(0,0,1)]"), "{error}");
+                assert!(blocks.contains(&"[(0,1,1)]"), "{error}");
+                assert_eq!(*qubit, ivec2(15, 11), "{error}");
+                assert_eq!(*round, 13, "{error}");
             }
             other => panic!("unexpected error {other:?}"),
         }

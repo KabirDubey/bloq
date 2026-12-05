@@ -1510,25 +1510,6 @@ impl BlockKind {
         }
     }
 
-    /// Returns whether two walking blocks are kept from sharing their
-    /// transit corridor by their step words alone.
-    ///
-    /// The same cells are shared by two walks with equal step words of
-    /// diagonal half steps, so an error for this overlap names the words.
-    /// Two walks from one start cell overlap whatever their words.
-    pub(crate) fn corridor_needs_equal_step_words(
-        self,
-        self_pos: IVec3,
-        other: BlockKind,
-        other_pos: IVec3,
-    ) -> bool {
-        let (BlockKind::Walking(kind), BlockKind::Walking(other_kind)) = (self, other) else {
-            return false;
-        };
-        walking_corridors_meet(kind, self_pos, other_kind, other_pos)
-            && !walking_words_share_a_corridor(kind, other_kind)
-    }
-
     /// Returns the cells that can host pipe connections, as offsets from the
     /// block position.
     pub fn connectable_offsets(self) -> Offsets {
@@ -1609,22 +1590,16 @@ fn walking_other_overlap_allowed(
     }
 }
 
+/// Two walks of one movement in one layer that start from different cells may
+/// share their corridor, whatever their step words. The compiler then checks,
+/// round by round, that they never use one physical qubit at the same time.
 fn walking_walking_overlap_allowed(
     kind: WalkingKind,
     pos: IVec3,
     other_kind: WalkingKind,
     other_pos: IVec3,
 ) -> bool {
-    walking_words_share_a_corridor(kind, other_kind)
-        && walking_corridors_meet(kind, pos, other_kind, other_pos)
-}
-
-/// Walks that share a corridor take their rounds together, which they can
-/// only with equal step words. Walks of axial full steps keep their corridor
-/// to themselves: in every round both would need the line of checks between
-/// the two patches.
-fn walking_words_share_a_corridor(kind: WalkingKind, other_kind: WalkingKind) -> bool {
-    kind.steps() == other_kind.steps() && !kind.steps().letters().any(StepLetter::is_axial)
+    walking_corridors_meet(kind, pos, other_kind, other_pos)
 }
 
 /// Two walks of one movement in one layer that start from different cells.
