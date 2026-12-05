@@ -476,7 +476,7 @@ A slide can instead take axial full steps, written `R`, `L`, `U` and `D`:
 write `step=axial` after the walk, as in
 `walk ZXZ [0,0,1] -> [0,1,2] step=axial`, which is short for `steps=[U]`. An
 axial full step moves the patch by one line of data qubits parallel to an
-axis, so the slide uses $d+1$ rounds. A word that mixes the two kinds of step
+axis, so the slide uses $d+1$ rounds. A word with both kinds of step
 is a valid word that the compiler does not build yet. Each round resets a
 line of data qubits ahead of the patch, measures every check of the old and of
 the new patch with six CNOT moments (five at $d=3$), and measures the trailing

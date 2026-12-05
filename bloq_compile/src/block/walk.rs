@@ -15,8 +15,8 @@
 //! both axes. An axial full step moves it by two units along one axis; axial
 //! means along `+x`, `-x`, `+y` or `-y` (see [`full_step`] for its round). A word
 //! is built when its letters are all diagonal half steps or all axial full
-//! steps. A word that mixes the two kinds is a valid word that this compiler
-//! does not build yet.
+//! steps. A word with both kinds of step is a valid word that this compiler does
+//! not build yet.
 //!
 //! Coordinates are doubled and Y-up: data qubits start at odd `(x, y)`
 //! positions and measure qubits start at even `(x, y)` positions. Therefore a
@@ -1670,7 +1670,7 @@ mod tests {
         // The word is valid; the text must not call it invalid.
         assert_eq!(
             error.to_string(),
-            "the step word is valid, but it mixes diagonal half steps with the axial full step U \
+            "the step word is valid, but it has both diagonal half steps and the axial full step U, \
              and this compiler builds only words of one kind of step so far"
         );
     }

@@ -498,7 +498,7 @@ pub enum WalkError {
     /// The walk's step word is valid, with both kinds of step, which the
     /// step compiler does not build yet.
     #[error(
-        "the step word is valid, but it mixes diagonal half steps with the axial full step {step} and this compiler builds only words of one kind of step so far"
+        "the step word is valid, but it has both diagonal half steps and the axial full step {step}, and this compiler builds only words of one kind of step so far"
     )]
     UnsupportedStep {
         /// First axial full step of the word.
