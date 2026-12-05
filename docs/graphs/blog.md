@@ -164,7 +164,8 @@ head and in the tail, and no axial full step on a diagonal movement. Whether
 the word ends at its cell depends on the code distance, so the compiler
 checks that, not BLOG. Neither promises a fault distance: that is tested on
 compiled blocks for a list of words. A word with both diagonal half steps
-and axial full steps is valid BLOG that the compiler does not build yet.
+and axial full steps can be valid BLOG, but the compiler does not build it
+yet.
 
 The layout rule is that two patches never use one physical qubit at the same
 time. Two walks of one movement that start in one layer from different cells
