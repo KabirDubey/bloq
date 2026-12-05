@@ -280,7 +280,9 @@ The result records the code distance and construction convention as metadata.
 ### Layout errors
 
 A compile error whose message starts with `WF-LAYOUT` comes from the compiler's
-check of the physical qubit layout. Three errors carry the prefix:
+check of the physical qubit layout. `WF` stands for well-formedness: bloq error
+messages that break a well-formedness rule start with the id of that rule, such
+as `WF-11` or `WF-LAYOUT`. Three errors carry the prefix:
 
 | Error | Meaning |
 | --- | --- |

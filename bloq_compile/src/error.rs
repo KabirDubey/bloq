@@ -8,7 +8,8 @@ use thiserror::Error;
 /// graph, circuit, and IR layers.
 ///
 /// A message that starts with `WF-LAYOUT` comes from the compiler's check of
-/// the physical qubit layout. Three variants carry the prefix:
+/// the physical qubit layout. `WF` stands for well-formedness. Three variants
+/// carry the prefix:
 /// [`OverlappingNodeQubit`](Self::OverlappingNodeQubit) (two nodes use one
 /// qubit in one round), [`LiveQubitReuse`](Self::LiveQubitReuse) (a qubit is
 /// reused while it still carries state to a consumer that has not run) and
