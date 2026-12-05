@@ -517,11 +517,16 @@ fn block_components(
     }
 
     // Parallel walks share transit qubits and therefore one set of common rounds,
-    // which they only have when their step words are equal.
+    // which they only have when their step words are equal. Two walks with axial
+    // letters can use one qubit in one round. The per round check compares only
+    // qubits of different nodes, so such walks stay separate nodes.
     for (index, &position) in block_positions.iter().enumerate() {
         let Some(kind) = walking.get(&position) else {
             continue;
         };
+        if kind.steps().letters().any(bloq_graph::StepLetter::is_axial) {
+            continue;
+        }
         for offset in kind
             .reserved_offsets()
             .into_iter()
