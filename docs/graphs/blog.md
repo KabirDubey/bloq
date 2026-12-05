@@ -166,14 +166,16 @@ checks that, not BLOG. Neither promises a fault distance: that is tested on
 compiled blocks for a list of words. A word with an axial full step is
 valid BLOG that the compiler does not build yet.
 
-Two walks of one movement that start in one layer from different cells may
-share the cells between them, whatever their step words. BLOG does not
-compare the words. The compiler checks, round by round, that the two walks
-never use one physical qubit in the same round, and it refuses a pair that
-does, naming both blocks and the round. A walk that has ended counts with its
-last round while the other still runs. Walks in different layers, walks of
-different movements, and a walk in place in a cell that another walk crosses
-are refused as an overlap of footprints.
+The layout rule is that two patches never use one physical qubit at the same
+time. Two walks of one movement that start in one layer from different cells
+may share the cells between them, whatever their step words. BLOG does not
+compare the words. The compiler applies the rule round by round: it refuses a
+pair of walks that use one physical qubit in the same round, naming both
+blocks and the round. A walk that has ended counts with its last round while
+the other still runs. The compiler does not yet check other pairs round by
+round. Walks in different layers, walks of different movements, and a walk in
+place in a cell that another walk crosses are refused when their footprints
+overlap.
 
 Height expressions include `d`, `2d`, `d/2`, and `3d+2`. For coefficient
 $k$ and offset $n$, a cube occupies $\lceil k\rceil$ logical time cells and
