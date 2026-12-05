@@ -140,22 +140,6 @@ impl Default for BlockGraph {
     }
 }
 
-/// The error for two blocks that may not both reserve `occupied`. Two walks
-/// kept apart by their step words alone get the error that says so.
-fn reserved_overlap_error(
-    kind: BlockKind,
-    pos: IVec3,
-    existing_kind: BlockKind,
-    existing_pos: IVec3,
-    occupied: IVec3,
-) -> BlockGraphError {
-    if kind.corridor_needs_equal_step_words(pos, existing_kind, existing_pos) {
-        BlockGraphError::WalkingCorridorNotShared(occupied)
-    } else {
-        BlockGraphError::BlockPositionOccupied(occupied)
-    }
-}
-
 impl BlockGraph {
     /// Replaces local geometry and actions while retaining interfaces and definitions.
     pub fn replace_local_body(&mut self, body: Self) {
@@ -1761,9 +1745,7 @@ impl BlockGraph {
     /// # Errors
     ///
     /// Returns [`BlockGraphError::BlockPositionOccupied`] if a reserved cell
-    /// collides with an existing block that does not permit the overlap, or
-    /// [`BlockGraphError::WalkingCorridorNotShared`] if only the step words
-    /// of two walking blocks keep them from sharing the cell.
+    /// collides with an existing block that does not permit the overlap.
     pub fn can_place_block(&self, block: &Block) -> Result<(), BlockGraphError> {
         self.can_place_block_except(block, None)
     }
@@ -1801,13 +1783,7 @@ impl BlockGraph {
                         if edited_region.is_some() {
                             return Err(BlockGraphError::BlockPositionOccupied(occupied));
                         }
-                        return Err(reserved_overlap_error(
-                            block.kind,
-                            block.pos,
-                            existing.kind(),
-                            existing.pos(),
-                            occupied,
-                        ));
+                        return Err(BlockGraphError::BlockPositionOccupied(occupied));
                     }
                 }
             }
@@ -1835,13 +1811,7 @@ impl BlockGraph {
                 .kind
                 .allows_reserved_overlap(block.pos, existing.kind, existing.pos, occupied)
             {
-                return Err(reserved_overlap_error(
-                    block.kind,
-                    block.pos,
-                    existing.kind,
-                    existing.pos,
-                    occupied,
-                ));
+                return Err(BlockGraphError::BlockPositionOccupied(occupied));
             }
         }
         Ok(())
@@ -2122,13 +2092,7 @@ impl BlockGraph {
                     existing_pos,
                     occupied,
                 ) {
-                    return Err(reserved_overlap_error(
-                        block.kind,
-                        block.pos,
-                        existing_kind,
-                        existing_pos,
-                        occupied,
-                    ));
+                    return Err(BlockGraphError::BlockPositionOccupied(occupied));
                 }
             }
         }
@@ -5081,11 +5045,12 @@ module main {
         assert_eq!(spans, (-2..=1, -1..=3, 4..=65_542));
     }
 
-    /// Patches slide into each other's cells only with one equal word that starts
-    /// in one round. A neighbour with another word, or one that starts a layer
-    /// later, is refused.
+    /// Two walks of one movement that start together in one layer from
+    /// different cells share their corridor, whatever their step words. The
+    /// compiler checks the rounds. A walk that starts a layer later, a walk in
+    /// place in the cell and a walk in the opposite direction are refused.
     #[test]
-    fn slides_that_share_a_cell_without_one_equal_word_are_refused() {
+    fn slides_in_one_corridor_share_it_whatever_their_step_words() {
         let slide = |first: &str, second: &str| {
             crate::parser::parse_blog_to_graph(&format!(
                 "BLOG 1.0\n\
@@ -5093,13 +5058,13 @@ module main {
                  1: walk ZXZ {second}\n"
             ))
         };
-        let equal = slide("steps=[UR,DR]", "[1,0,1] -> [2,0,2] steps=[UR,DR]");
-        assert!(
-            equal.is_ok(),
-            "equal words that start together share a cell"
-        );
         for (second, why) in [
+            ("[1,0,1] -> [2,0,2] steps=[UR,DR]", "an equal word"),
             ("[1,0,1] -> [2,0,2] steps=[DR,UR]", "another word"),
+        ] {
+            assert!(slide("steps=[UR,DR]", second).is_ok(), "{why}");
+        }
+        for (second, why) in [
             ("[1,0,2] -> [2,0,3] steps=[UR,DR]", "a later start"),
             (
                 "[1,0,1] -> [1,0,2] steps=[UR,DL]",
