@@ -819,6 +819,84 @@ fn a_walk_in_place_beside_a_longer_walk_emits_deterministic_stim() {
     }
 }
 
+/// The last moment with a gate, for each line of a register. A line is the band
+/// of qubits whose `y` falls in the cells of that line, which are `2d + 2`
+/// apart. A gate in moment `k` has `k` ticks before it.
+fn last_gate_moment_per_line(text: &str, distance: i32, lines: usize) -> Vec<usize> {
+    let pitch = 2 * distance + 2;
+    let mut line_of = std::collections::BTreeMap::new();
+    let mut last = vec![None; lines];
+    let mut moment = 0;
+    for text_line in text.lines() {
+        let name = text_line.split([' ', '(']).next().unwrap_or("");
+        match name {
+            "" | "DETECTOR" | "OBSERVABLE_INCLUDE" | "SHIFT_COORDS" => {}
+            _ if name.starts_with('#') => {}
+            "TICK" => moment += 1,
+            "QUBIT_COORDS" => {
+                let inside = text_line.split_once('(').expect("coordinates open").1;
+                let (coords, qubit) = inside.split_once(')').expect("coordinates close");
+                let y: f64 = coords
+                    .split(',')
+                    .nth(1)
+                    .expect("two coordinates")
+                    .trim()
+                    .parse()
+                    .expect("a number");
+                line_of.insert(
+                    qubit.trim().parse::<usize>().expect("a qubit index"),
+                    (y / f64::from(pitch)).floor() as usize,
+                );
+            }
+            _ => {
+                for qubit in text_line
+                    .split(' ')
+                    .skip(1)
+                    .filter_map(|word| word.parse::<usize>().ok())
+                {
+                    let line = line_of[&qubit];
+                    last[line] = Some(moment);
+                }
+            }
+        }
+    }
+    last.into_iter()
+        .map(|moment| moment.expect("every line has a gate"))
+        .collect()
+}
+
+/// Three lines of two patches in adjacent cells: the outer lines wiggle twice
+/// in place, the middle line slides one cell in `+x`, and each patch enters
+/// the cell its neighbour leaves. With aligned moments the lines run in step,
+/// since a walk starts when its qubits are free. All three lines end in the
+/// same moment and every detector is deterministic.
+#[test]
+fn a_register_shift_of_three_lines_runs_in_step_and_verifies() {
+    let blog = include_str!("../../docs/examples/viewers/register-shift.blog");
+    let graph = bloq_graph::parse_blog_to_graph(blog).expect("the register shift parses");
+    for distance in [3, 5] {
+        let program = make_context(distance as u32)
+            .compile(&graph)
+            .expect("the register shift compiles")
+            .bloq;
+        program.validate().expect("the register shift verifies");
+        for align in [false, true] {
+            let options = BloqStimOptions::new().with_align_moments(align);
+            let text = emit_bloq_stim_with(&program, &options).expect("the program emits Stim");
+            let circuit: Circuit = text.parse().unwrap();
+            assert_eq!(circuit.num_observables(), 6, "d{distance} align={align}");
+            circuit.detector_error_model().unwrap();
+            if align {
+                let last = last_gate_moment_per_line(&text, distance, 3);
+                assert!(
+                    last.iter().all(|moment| *moment == last[0]),
+                    "d{distance}: the lines end in moments {last:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Each step word listed here keeps the code distance: the X and the Z
 /// memory, with a top boundary of either basis. Each word is listed with
 /// whether its circuit is its own or the one of the shorthand. The distance

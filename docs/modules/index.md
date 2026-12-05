@@ -226,6 +226,51 @@ an analysis example: its named readouts still touch live outputs. The
 [complete controlled adder](adder.md) connects neighboring stages and closes
 those readouts for execution.
 
+### Register shift
+
+Three lines of two patches sit in adjacent cells. The outer lines wiggle:
+each patch walks in place twice, two stacked walks of $d + 1$ rounds. The
+middle line slides every patch one cell in `+x` with one slow slide of
+$2d + 2$ rounds. Each patch enters the cell its neighbour leaves, and the
+leading patch enters an empty cell. `WiggleLine` and `SlideLine` are placed
+once or twice each, and the parent owns the cubes at both ends.
+
+The lines run in step when you compile with `--align-moments`. Each walk is a
+block of its own source layer, but the aligned schedule starts a walk when its
+qubits are free. The second wiggle does not wait for the end of the slide. It
+starts when the first wiggle ends, so all three lines end in the same moment.
+
+::::{md-tab-set}
+:::{md-tab-item} Python
+```{literalinclude} ../../bloq_py/examples/register_shift.py
+:language: python
+:start-after: "[build-start]"
+:end-before: "[build-end]"
+```
+:::
+:::{md-tab-item} Rust
+```{literalinclude} ../../bloq/examples/register_shift.rs
+:language: rust
+:start-after: "[build-start]"
+:end-before: "[build-end]"
+```
+:::
+:::{md-tab-item} BLOG
+```{literalinclude} ../examples/viewers/register-shift.blog
+:language: blog
+```
+:::
+::::
+
+```{bloq-view} register_shift
+:source: examples/viewers/register-shift.blog
+:modules:
+```
+
+Walks beside each other share a corridor only with equal step words that start
+in the same round, so a line of equal slides compiles and a neighbour with
+another word, or one that starts later, is refused.
+
 Continue with [BLOG Format](../graphs/blog.md) to write and exchange complete
 module hierarchies as source files.
 
