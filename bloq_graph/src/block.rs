@@ -839,11 +839,12 @@ impl std::fmt::Display for StepWord {
 /// default word `[UR,DL]` is the wiggle of arXiv:2302.02192, section 5.4.
 ///
 /// The block reserves the bounding box of its two cells in both time
-/// layers. Two blocks overlap when they reserve one cell; no check follows
-/// the patches round by round. Blocks in neighbouring cells that must keep
-/// apart in every round, such as a walk in place beside a moving walk, need
-/// equal numbers of rounds and words that step in phase. Nothing here checks
-/// or arranges that, and no test covers it.
+/// layers. Two blocks overlap when they reserve one cell. Among walks, the
+/// graph accepts an overlap only for two walks of one movement that start in
+/// one layer from different cells. This type does not compare step words.
+/// The compiler compares the nodes of one layer round by round, and refuses
+/// two patches that use one physical qubit in the same round. Thus a walk in
+/// place beside a moving walk can need words that step in phase.
 ///
 /// The fault distance is a property of this block compiled at a code
 /// distance, not of its word.
