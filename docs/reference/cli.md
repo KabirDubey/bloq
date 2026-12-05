@@ -52,7 +52,7 @@ bloq compile --gallery cnot -d 3 --fill 0 -o cnot-memory.stim
 | `-j, --jobs N` | Concurrent distance/fill targets; positive integer. Default: available cores capped at 4 |
 | `--limit FIELD=COUNT` | Override a compiler resource field; repeat for several fields, or use `unlimited` |
 | `--prepare-t-with-mpps` | Use product-state resets and one stabilizer MPP instead of T-state cultivation |
-| `--align-moments` | Align compatible Clifford node moments by z layer in noiseless Stim; requires `--backend stim` |
+| `--align-moments` | Align compatible Clifford node moments in noiseless Stim; each lane (one node's moments and the physical qubits it uses) starts when the lanes that conflict with it (they share a qubit or a graph path) end, across source layers; requires `--backend stim` |
 | `--clifford-proxy` | Replace T resources with perfect ports and sample a static selective path |
 | `--proxy-seed SEED` | Reproducible seed, requires `--clifford-proxy` |
 | `-o, --output PATH` | Output path, or base path for multiple targets |
