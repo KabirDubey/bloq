@@ -184,7 +184,9 @@ pub fn emit_bloq_stim(program: &Bloq) -> Result<String, StimEmissionError> {
 /// [`emit_bloq_stim`] under explicit [`BloqStimOptions`].
 ///
 /// With moment alignment enabled, repeat bodies are flattened and compatible raw moments from
-/// quantum nodes occupying the same source layer share global `TICK` slots.
+/// quantum nodes share global `TICK` slots. A node starts after every earlier node that shares
+/// a qubit or a graph path with it, even when that node is on a lower source layer, so nodes
+/// of different source layers can share slots.
 /// Ordinary temporal seams alongside a temporal Hadamard receive one memory round
 /// using the compiled program's padding templates.
 ///

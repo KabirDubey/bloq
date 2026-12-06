@@ -663,8 +663,12 @@ impl PyIsolatedTAttemptArtifacts {
 ///         :meth:`Bloq.from_binary` / :meth:`Bloq.load`, edited by hand, or
 ///         produced elsewhere: the backend assumes a well-formed program and
 ///         may otherwise emit a silently wrong circuit.
-///     align_moments: Flatten repeats and merge compatible Clifford moments by
-///         z layer. Noise, if requested, is applied to the aligned schedule.
+///     align_moments: Flatten repeats and merge compatible Clifford moments.
+///         A lane is one node's list of moments together with the physical
+///         qubits that node uses. Each lane starts when the lanes that
+///         conflict with it (they share a qubit or a graph path) end, across
+///         source layers. Noise, if requested, is applied to the aligned
+///         schedule.
 ///         Defaults to ``False``.
 ///
 /// Raises:
