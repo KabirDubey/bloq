@@ -1621,36 +1621,28 @@ mod tests {
     }
 
     #[test]
-    fn walks_share_a_corridor_only_by_equal_words_of_diagonal_half_steps() {
+    fn walks_of_one_movement_share_a_corridor_whatever_their_words() {
         let train = |rear: &str, front: &str| {
             parse_blog_to_graph(&format!(
                 "BLOG 1.0\n\n  0: walk ZXZ [0, 0, 0] -> [0, 1, 1] {rear}\n  1: walk ZXZ [0, 1, 0] -> [0, 2, 1] {front}\n"
             ))
         };
-        for word in ["", "steps=[UL,UR]", "steps=UR,[UL,UR],UL"] {
-            train(word, word).expect(word);
-        }
+        // The graph does not look at the words. The compiler refuses a pair
+        // of words whose letters in the same round use the same physical
+        // qubit.
         for (rear, front) in [
+            ("", ""),
+            ("steps=[UL,UR]", "steps=[UL,UR]"),
+            ("steps=UR,[UL,UR],UL", "steps=UR,[UL,UR],UL"),
             ("", "steps=[UL,UR]"),
             ("", "steps=UR,UL,[UR,UL]"),
             ("", "step=axial"),
             ("step=axial", ""),
             ("steps=U,[U]", "step=axial"),
-            // Two walks of axial full steps would both need the line of
-            // checks between them in every round.
             ("step=axial", "step=axial"),
             ("steps=R,[U],L", "steps=R,[U],L"),
         ] {
-            let error = train(rear, front).expect_err(front);
-            // The error gives the reason: the same cells are legal for two
-            // walks with equal words of diagonal half steps.
-            assert!(
-                error.to_string().contains(
-                    "walking blocks share the transit corridor at position [0, 1, 0] only \
-                     with equal step words of diagonal half steps"
-                ),
-                "{rear} | {front}: {error}"
-            );
+            train(rear, front).unwrap_or_else(|error| panic!("{rear} | {front}: {error}"));
         }
         // Two walks through the same two cells of one layer in opposite
         // directions are an overlap of footprints, whatever the words.

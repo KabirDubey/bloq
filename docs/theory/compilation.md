@@ -262,7 +262,9 @@ Finalization turns the assembled pieces into one program:
    activation guards, selectors, retry roots, and fold roles. Infer each cut's
    logical operators from the optimized IR.
 4. **Check the layout.** Confirm that no two coexisting instances claim the
-   same physical qubit at the same time.
+   same physical qubit at the same time. A failure of this check is a compile
+   error whose message starts with `WF-LAYOUT`: see
+   [Layout errors](#layout-errors).
 
 Occupancy ordering also protects pending quantum state while a readout or
 selector is unavailable. Boundary flows identify the qubits that must remain
@@ -274,6 +276,19 @@ checked under their shared predicates; region reuse is rejected when its
 conditional body cannot be summarized in the containing Boolean domain.
 
 The result records the code distance and construction convention as metadata.
+
+### Layout errors
+
+A compile error whose message starts with `WF-LAYOUT` comes from the compiler's
+check of the physical qubit layout. `WF` stands for well-formedness: when a
+program breaks a well-formedness rule, the bloq error message starts with the
+id of that rule, such as `WF-11` or `WF-LAYOUT`. Three errors carry the prefix:
+
+| Error | Meaning |
+| --- | --- |
+| `OverlappingNodeQubit` | Two nodes of one layer use one physical qubit in one round. Rounds are compared by index; a node that has ended counts with its last round for every later round of the other node, and the message gives the round of the longer node. The message names both blocks, the qubit and the round. |
+| `LiveQubitReuse` | A dependency forces a node to reuse a qubit that still carries state to a consumer that has not run. |
+| `ConditionalRegionLivenessUnsupported` | The compiler cannot prove that a qubit is safe to reuse around a region whose body membership is conditional. |
 
 ## Measuring reuse
 

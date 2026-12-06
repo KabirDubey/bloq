@@ -263,13 +263,12 @@ fn compile_native(
             .collect();
         (assembly.bloq, interface, warnings)
     };
-    finish_native(context, started, &graph, bloq, interface, warnings)
+    finish_native(context, started, bloq, interface, warnings)
 }
 
 fn finish_native(
     context: &CompileContext,
     started: web_time::Instant,
-    graph: &BlockGraph,
     mut bloq: Bloq,
     interface: crate::lower::LogicalInterface,
     warnings: Vec<&'static str>,
@@ -280,7 +279,7 @@ fn finish_native(
     crate::lower::finish_program(&mut bloq, interface)?;
     bloq.insert_metadata(super::CODE_DISTANCE_METADATA_KEY, distance);
     bloq.insert_metadata(super::CONVENTION_METADATA_KEY, "fixed-bulk".to_owned());
-    crate::lower::validate_bloq_qubit_layout_with_limits(&bloq, graph, limits.boolean_limits())?;
+    crate::lower::validate_bloq_qubit_layout_with_limits(&bloq, limits.boolean_limits())?;
     Ok(CompileArtifacts {
         bloq,
         warnings,
