@@ -13,8 +13,10 @@
 //! letter (see `bloq_graph::StepWord` for the letters, their vectors and the
 //! number of rounds). A diagonal half step moves the patch by one unit along
 //! both axes. An axial full step moves it by two units along one axis; axial
-//! means along `+x`, `-x`, `+y` or `-y`. A word with an axial full step is a
-//! valid word that this compiler does not build yet.
+//! means along `+x`, `-x`, `+y` or `-y` (see [`full_step`] for its round). A word
+//! is built when its letters are all diagonal half steps or all axial full
+//! steps. A word with both kinds of step can be a valid word, but this compiler
+//! does not build it yet.
 //!
 //! Coordinates are doubled and Y-up: data qubits start at odd `(x, y)`
 //! positions and measure qubits start at even `(x, y)` positions. Therefore a
@@ -45,6 +47,8 @@ use crate::block::patch::{Patch, Tile};
 use crate::block::{CompiledTemplate, LoweringTemplate};
 use crate::signature::Connectivity;
 use crate::{CompileError, FxSet, WalkError};
+
+mod full_step;
 
 /// Compile a walking block into one chunk per letter of its step word.
 pub(super) fn compile_walking(
@@ -106,14 +110,18 @@ pub(super) fn compile_walking(
     Ok(Arc::new(LoweringTemplate::from_chunks(chunks, gateway)?))
 }
 
-/// A word with an axial full step is valid, and not built yet: only words of
-/// diagonal half steps are compiled. The check reads the head, the fill and
-/// the tail, so a letter counts wherever it stands.
+/// A word of both kinds of step is valid, and not built yet: a word is
+/// compiled when its letters are all diagonal half steps or all axial full
+/// steps. The check reads the head, the fill and the tail, so a letter counts
+/// wherever it stands.
 fn check_step_word(word: StepWord) -> Result<(), CompileError> {
-    match word.letters().find(|step| step.is_axial()) {
-        Some(step) => Err(walking_error(WalkError::UnsupportedStep { step })),
-        None => Ok(()),
+    let Some(step) = word.letters().find(|step| step.is_axial()) else {
+        return Ok(());
+    };
+    if word.letters().any(|step| !step.is_axial()) {
+        return Err(walking_error(WalkError::UnsupportedStep { step }));
     }
+    Ok(())
 }
 
 fn walking_step_mode(
@@ -200,6 +208,7 @@ fn make_step_chunks(
             &states[previous].regions,
             step,
             top_basis,
+            distance,
             mode,
         )?;
         states[index % 2] = CarriedState::settled(build.patch, build.regions);
@@ -351,6 +360,7 @@ fn midline_observable_refs(
             observable_basis,
             distance,
             patch_offset,
+            step,
             final_patch_offset,
         );
         if !measurements.is_empty() {
@@ -370,8 +380,19 @@ fn midline_measurement_refs(
     basis: Basis,
     distance: u32,
     current_patch_offset: IVec2,
+    step: IVec2,
     final_patch_offset: Option<IVec2>,
 ) -> Vec<u32> {
+    // The line of the observable is along `x` exactly when its basis differs
+    // from `top_basis`. An axial full step orthogonal to the line carries it
+    // to the next line of data qubits through the line of checks between
+    // the two.
+    let along_x = basis == top_basis.flip();
+    let crosses_check_line = match (step.x, step.y) {
+        (0, _) => along_x,
+        (_, 0) => !along_x,
+        _ => false,
+    };
     let target_basis = PauliBasis::from(basis);
     let mut measurements = FxSet::default();
     for op in chunk_ops(chunk) {
@@ -388,7 +409,12 @@ fn midline_measurement_refs(
             continue;
         }
         for (&q, &measurement_id) in measured_qubits.iter().zip(measured_ids) {
-            if on_midline(q, distance, top_basis, basis, current_patch_offset)
+            let on_current_line = if crosses_check_line {
+                on_crossed_check_line(q, distance, along_x, current_patch_offset, step)
+            } else {
+                on_midline(q, distance, top_basis, basis, current_patch_offset)
+            };
+            if on_current_line
                 || final_patch_offset
                     .is_some_and(|offset| on_midline(q, distance, top_basis, basis, offset))
             {
@@ -428,6 +454,29 @@ fn on_midline(
         && (1 + offset_along..=2 * d - 1 + offset_along).contains(&along)
 }
 
+/// Whether `q` is a measure qubit of the line of checks the midline crosses.
+///
+/// An axial full step orthogonal to the midline carries it to the next line
+/// of data qubits. Every check of the midline's basis between the two lines
+/// is measured in the round, the two boundary checks included, and their
+/// product is the old line times the new one.
+fn on_crossed_check_line(
+    q: IVec2,
+    distance: u32,
+    along_x: bool,
+    patch_offset: IVec2,
+    step: IVec2,
+) -> bool {
+    let d = distance as i32;
+    let line = IVec2::splat(d) + patch_offset + step / 2;
+    let (along, constant, line_along, line_constant) = if along_x {
+        (q.x, q.y, line.x, line.y)
+    } else {
+        (q.y, q.x, line.y, line.x)
+    };
+    constant == line_constant && (line_along - d..=line_along + d).contains(&along)
+}
+
 /// One freshly built step: its chunk and the state crossing into the next step.
 struct StepBuild {
     chunk: Chunk,
@@ -440,10 +489,13 @@ fn make_step_chunk(
     old_regions: &[Region],
     step: StepLetter,
     top_basis: Basis,
+    distance: u32,
     mode: StepMode,
 ) -> Result<StepBuild, CompileError> {
     if step.is_axial() {
-        return Err(walking_error(WalkError::UnsupportedStep { step }));
+        // The round of an axial full step is self-contained: it carries no
+        // regions.
+        return full_step::make_full_step_chunk(old_patch, step, top_basis, distance, mode);
     }
     let step = step.vector();
     let geometry = StepGeometry::new(step, top_basis);
@@ -693,8 +745,10 @@ struct StepFrame {
 
 impl StepFrame {
     fn covering(patch: &Patch) -> Self {
-        // One diagonal step and the expansion probes reach at most two
-        // half-cells beyond the current patch in every direction.
+        // One diagonal half step and the expansion probes reach at most two
+        // half-cells beyond the current patch in every direction. An axial
+        // full step reaches exactly two: its new boundary checks ahead of the
+        // patch.
         const MARGIN: i32 = 2;
         let mut min = IVec2::MAX;
         let mut max = IVec2::MIN;
@@ -889,6 +943,21 @@ impl CxLayer {
         self.cells[target_index].control = control;
         self.touched.push(control_index);
         self.touched.push(target_index);
+    }
+
+    /// Whether `q` takes part in no pair of the layer yet.
+    fn is_idle(&self, q: IVec2) -> bool {
+        let cell = self.cell(q);
+        cell.target == NO_QUBIT && cell.control == NO_QUBIT
+    }
+
+    /// Fill `pairs` from the pairs added so far, in sorted order.
+    fn collect_pairs(&mut self) {
+        for (index, cell) in self.cells.iter().enumerate() {
+            if cell.control != NO_QUBIT {
+                self.pairs.push((cell.control, self.frame.coord(index)));
+            }
+        }
     }
 
     #[inline]
@@ -1452,11 +1521,7 @@ fn make_cx_layer(
         }
     }
 
-    for (index, cell) in layer.cells.iter().enumerate() {
-        if cell.control != NO_QUBIT {
-            layer.pairs.push((cell.control, layer.frame.coord(index)));
-        }
-    }
+    layer.collect_pairs();
 }
 
 #[cfg(test)]
@@ -1495,6 +1560,57 @@ mod tests {
         assert_eq!(total, movement * (2 * distance as i32 + 2));
     }
 
+    /// The fast slide for a top boundary of either basis (and a memory of
+    /// either basis) in each of the four directions `+x`, `-x`, `+y`, `-y`:
+    /// every round has its flows and both observables resolve.
+    #[rstest]
+    fn fast_slides_compile_one_chunk_per_line_of_data_qubits(
+        #[values(3, 5)] distance: u32,
+        #[values(
+            bloq_graph::WalkingBoundaryKind::ZXZ,
+            bloq_graph::WalkingBoundaryKind::ZXX,
+            bloq_graph::WalkingBoundaryKind::XZZ,
+            bloq_graph::WalkingBoundaryKind::XZX
+        )]
+        boundary: bloq_graph::WalkingBoundaryKind,
+        #[values(IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y)] movement: IVec2,
+        #[values(
+            Connectivity::ISOLATED,
+            Connectivity::ISOLATED.with_pipe(Direction::ZMINUS).with_pipe(Direction::ZPLUS)
+        )]
+        connectivity: Connectivity,
+    ) {
+        let kind = WalkingKind::new(boundary, movement)
+            .and_then(|kind| kind.with_step_style(bloq_graph::WalkStepStyle::Axial))
+            .expect("valid walking kind");
+        let steps = kind
+            .step_word(distance)
+            .expect("the shorthand word spans one cell");
+        let top_basis = boundary.y();
+        let chunks = make_step_chunks(top_basis, distance, &steps, |index| {
+            walking_step_mode(connectivity, boundary.z(), index, steps.len())
+        })
+        .expect("step chunks");
+        assert_eq!(chunks.len(), distance as usize + 1);
+        // Translated chunks must stay valid rounds.
+        for chunk in &chunks {
+            step_chunk(chunk).verify_flows(None, None).expect("flows");
+        }
+
+        let template = compile_walking(kind, connectivity, distance).expect("compile walking");
+        for basis in [Basis::X, Basis::Z] {
+            let key = LocalStabilizer::new(
+                Pauli::from(basis),
+                walking_gateway_connectivity(connectivity),
+            );
+            let entry = &template.observable_gateway[&key];
+            // Every round contributes: a trailing data qubit to the line
+            // parallel to the motion, a line of checks to the other line.
+            assert_eq!(entry_chunk_span(entry), distance as usize + 1);
+            assert_gateway_measurements_resolve(&template, entry);
+        }
+    }
+
     /// The kind of the `+y` walk that BLOG text with `modifiers` describes.
     fn walk_from_blog(modifiers: &str) -> WalkingKind {
         walk_to_from_blog(IVec2::Y, modifiers)
@@ -1529,14 +1645,17 @@ mod tests {
         }
     }
 
+    /// The last two words hold both kinds of step only in the head, the
+    /// fill and the tail together: at d = 3 their head and tail already
+    /// reach the cell.
     #[rstest]
-    fn axial_full_steps_are_not_compiled_yet(
+    fn step_words_of_both_kinds_of_step_are_not_compiled_yet(
         #[values(
-            "step=axial",
-            "steps=[U]",
             "steps=UR,UL,[U]",
             "steps=U,[UR,UL]",
-            "steps=UR,UL,UR,UL,[U],UR,UL,UR,UL"
+            "steps=[U],UL,UR",
+            "steps=UR,UL,UR,UL,[U],UR,UL,UR,UL",
+            "steps=U,U,U,U,[UR,UL]"
         )]
         modifiers: &str,
         #[values(3, 5)] distance: u32,
@@ -1551,15 +1670,15 @@ mod tests {
         // The word is valid; the text must not call it invalid.
         assert_eq!(
             error.to_string(),
-            "the step word is valid, but it has the axial full step U and this compiler builds \
-             only words of diagonal half steps so far"
+            "the step word is valid, but it has both diagonal half steps and the axial full step U, \
+             and this compiler builds only words of one kind of step so far"
         );
     }
 
-    /// The documented example words of diagonal half steps (see
-    /// `bloq_graph::StepWord`): gliding and the slow slide move the patch one
-    /// cell in `2d + 2` rounds, and the wiggle of arXiv:2302.02192, section
-    /// 5.4, holds it in place for `d + 1` rounds.
+    /// The documented example words (see `bloq_graph::StepWord`): gliding
+    /// and the slow slide move the patch one cell in `2d + 2` rounds, the
+    /// fast slide moves it one cell in `d + 1` rounds, and the wiggle of
+    /// arXiv:2302.02192, section 5.4, holds it in place for `d + 1` rounds.
     #[rstest]
     #[case::gliding(IVec2::ONE, "steps=[UR]", 2)]
     #[case::slow_slide(IVec2::Y, "steps=[UR,UL]", 2)]
@@ -1567,6 +1686,9 @@ mod tests {
     #[case::wiggle_shorthand(IVec2::ZERO, "", 1)]
     #[case::wiggle_other_diagonal(IVec2::ZERO, "steps=[UL,DR]", 1)]
     #[case::in_place_with_head_and_tail(IVec2::ZERO, "steps=UR,[UL,DR],DL", 1)]
+    #[case::fast_slide(IVec2::Y, "steps=[U]", 1)]
+    #[case::fast_slide_shorthand(IVec2::Y, "step=axial", 1)]
+    #[case::walk_in_place_of_axial_full_steps(IVec2::ZERO, "steps=[U,D]", 1)]
     fn example_words_compile_with_valid_flows(
         #[case] movement: IVec2,
         #[case] modifiers: &str,
@@ -1668,8 +1790,9 @@ mod tests {
         let mut patch = make_normal_surface_code_patch(distance, top_basis);
         let mut regions = initial_contracting_regions(&patch);
         for (index, (&step, chunk)) in steps.iter().zip(&chunks).enumerate() {
-            let fresh = make_step_chunk(&patch, &regions, step, top_basis, StepMode::Bulk)
-                .expect("fresh step");
+            let fresh =
+                make_step_chunk(&patch, &regions, step, top_basis, distance, StepMode::Bulk)
+                    .expect("fresh step");
             let chunk = step_chunk(chunk);
             assert_eq!(chunk_ops(chunk), chunk_ops(&fresh.chunk), "step {index}");
             // A translated flow keeps everything but its center, which is an
@@ -1693,14 +1816,45 @@ mod tests {
         }
     }
 
+    /// A walk has no distance error of its own. Every caller reaches it
+    /// through `CompileConfig::try_new`, which admits only odd distances of
+    /// at least 3. This case is an even distance.
+    #[rstest]
+    fn a_walk_of_axial_full_steps_at_an_even_distance_is_an_invalid_distance(
+        #[values("step=axial", "steps=U,[U]")] modifiers: &str,
+        #[values(2, 4, 6)] distance: u32,
+    ) {
+        assert_invalid_distance(modifiers, distance);
+    }
+
+    /// The other case of the same check: an odd distance below 3.
+    #[rstest]
+    fn a_walk_of_axial_full_steps_at_distance_one_is_an_invalid_distance(
+        #[values("step=axial", "steps=U,[U]")] modifiers: &str,
+    ) {
+        assert_invalid_distance(modifiers, 1);
+    }
+
+    fn assert_invalid_distance(modifiers: &str, distance: u32) {
+        let blog = format!("BLOG 1.0\n0: walk ZXZ [0,0,0] -> [0,1,1] {modifiers}\n");
+        let graph = bloq_graph::parse_blog_to_graph(&blog).expect("valid BLOG");
+        assert!(matches!(
+            crate::compile(&graph, distance),
+            Err(CompileError::InvalidDistance(got)) if got == distance
+        ));
+    }
+
     #[rstest]
     fn step_words_that_miss_the_cell_do_not_compile(
         #[values(
             "steps=[UR,UR]",
             "steps=UR,[UR,UL]",
+            "steps=[D]",
             "steps=[UR,DL]",
-            "steps=[UR,DR]",
-            "steps=UR,UL,UR,UL,[DR,DL],UR,UL,UR,UL"
+            "steps=[R]",
+            "steps=U,U,U,U,[R]",
+            "steps=U,U,U,U,[D]",
+            "steps=U,U,U,U,[D],U,U,U,U"
         )]
         modifiers: &str,
         #[values(3, 5, 7)] distance: u32,
@@ -1723,6 +1877,11 @@ mod tests {
     /// round at one distance can be the whole walk, or pass the cell, at a
     /// smaller one.
     #[rstest]
+    #[case("steps=U,U,[U],U", &[], &[(3, 4), (5, 6)])]
+    #[case("steps=U,U,[U],U,U", &[], &[(3, 4), (5, 6), (7, 8)])]
+    #[case("steps=U,U,U,U,[U]", &[], &[(3, 4), (5, 6)])]
+    #[case("steps=U,U,U,U,[U],U", &[3], &[(5, 6)])]
+    #[case("steps=U,U,U,U,[U],U,U,U,U", &[3, 5], &[(7, 8), (9, 10)])]
     #[case("steps=UR,UL,UR,[UL,UR],UL,UR,UL", &[], &[(3, 8), (5, 12)])]
     #[case("steps=UR,UL,UR,UL,[UR,UL],UR,UL,UR,UL", &[1], &[(3, 8), (5, 12)])]
     fn a_step_word_compiles_where_its_head_and_tail_stay_within_the_cell(
@@ -1747,6 +1906,82 @@ mod tests {
                 compile_walking(kind, Connectivity::ISOLATED, distance).expect("compile walking");
             let key = LocalStabilizer::new(Pauli::Z, Connectivity::ISOLATED);
             assert_eq!(entry_chunk_span(&template.observable_gateway[&key]), rounds);
+        }
+    }
+
+    /// Words of axial full steps with a head or a tail, some of which leave
+    /// the line of motion and return, for every boundary orientation and
+    /// every direction of motion.
+    #[rstest]
+    fn words_of_axial_full_steps_with_a_head_or_a_tail_compile_one_chunk_per_letter(
+        #[values(
+            ("step=axial", 0),
+            ("steps=U,[U]", 0),
+            ("steps=U,U,[U],U", 0),
+            ("steps=U,U,U,U,[U]", 0),
+            ("steps=U,U,[U],U,U", 0),
+            ("steps=R,[U],L", 2),
+            ("steps=L,R,[U]", 2),
+            ("steps=[U],R,L", 2),
+            ("steps=U,D,[U]", 2),
+            ("steps=[U],D,U", 2),
+            ("steps=[U,U]", 0),
+            ("steps=R,L,[U]", 2)
+        )]
+        word: (&str, usize),
+        #[values(3, 5)] distance: u32,
+        #[values(
+            bloq_graph::WalkingBoundaryKind::ZXZ,
+            bloq_graph::WalkingBoundaryKind::ZXX,
+            bloq_graph::WalkingBoundaryKind::XZZ,
+            bloq_graph::WalkingBoundaryKind::XZX
+        )]
+        boundary: bloq_graph::WalkingBoundaryKind,
+        #[values(IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y)] movement: IVec2,
+        #[values(
+            Connectivity::ISOLATED,
+            Connectivity::ISOLATED.with_pipe(Direction::ZMINUS).with_pipe(Direction::ZPLUS)
+        )]
+        connectivity: Connectivity,
+    ) {
+        let (modifiers, extra_rounds) = word;
+        let kind = walk_from_blog(modifiers)
+            .with_boundary(boundary)
+            .turned_to(movement)
+            .expect("a word turns by quarter turns");
+        // A word may take at most `distance - 1` extra rounds over the base, so words
+        // with two more rounds than a one cell walk fit at distance 5, not at 3.
+        if extra_rounds as u32 + 1 >= distance {
+            let error = kind
+                .step_word(distance)
+                .expect_err("the word passes the cap");
+            let bloq_graph::StepWordError::TooManyExtraRounds(error) = error else {
+                panic!("expected too many extra rounds at distance {distance}");
+            };
+            assert_eq!(error.extra, extra_rounds as u32 + 1);
+            assert_eq!(error.max_extra, distance - 1);
+            return;
+        }
+        let steps = kind.step_word(distance).expect("the word spans one cell");
+        assert_eq!(steps.len(), distance as usize + 1 + extra_rounds);
+        let chunks = make_step_chunks(boundary.y(), distance, &steps, |index| {
+            walking_step_mode(connectivity, boundary.z(), index, steps.len())
+        })
+        .expect("step chunks");
+        assert_eq!(chunks.len(), steps.len());
+        for chunk in &chunks {
+            step_chunk(chunk).verify_flows(None, None).expect("flows");
+        }
+
+        let template = compile_walking(kind, connectivity, distance).expect("compile walking");
+        for basis in [Basis::X, Basis::Z] {
+            let key = LocalStabilizer::new(
+                Pauli::from(basis),
+                walking_gateway_connectivity(connectivity),
+            );
+            let entry = &template.observable_gateway[&key];
+            assert_eq!(entry_chunk_span(entry), steps.len());
+            assert_gateway_measurements_resolve(&template, entry);
         }
     }
 

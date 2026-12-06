@@ -457,12 +457,57 @@ A walking block translates a patch while preserving its logical state and
 boundary orientation. New data enters at the leading edge and trailing data
 is measured away, with syndrome extraction throughout.
 
-A slide alternates two diagonal steps to move one spatial cell along an axis.
-A glide repeats the same diagonal step. Both use $2(d+1)$ elementary rounds;
+A slide alternates two diagonal half steps to move one spatial cell along an
+axis. A glide repeats the same diagonal half step. Both use $2(d+1)$ elementary rounds;
 each initializes new data, applies four CNOT layers, and measures vacated data.
 These rounds have translated supports. Measurements along each step's moving
 middle line contribute to logical X/Z parities; final readout also includes
 the middle line at the final position.
+
+The steps above are diagonal half steps, written `UR`, `UL`, `DR` and `DL`.
+A walk can name its steps with `steps=`: a fixed head, one fill in brackets
+(one letter or a pair) and a fixed tail, as in `steps=UR,[UL,UR],UL`. The
+fill repeats until the word ends at the next cell, and each letter takes one
+round. The fill moves the patch forward, parallel to the direction of motion,
+and repeats zero or more times, so that the letters add up to one cell. With
+no modifier a slide in `+y` takes `steps=[UR,UL]`.
+
+A slide can instead take axial full steps, written `R`, `L`, `U` and `D`:
+write `step=axial` after the walk, as in
+`walk ZXZ [0,0,1] -> [0,1,2] step=axial`, which is short for `steps=[U]`. An
+axial full step moves the patch by one line of data qubits parallel to an
+axis, so the slide uses $d+1$ rounds. A word with both kinds of step
+can be a valid word, but the compiler does not build it yet. Each round resets a
+line of data qubits ahead of the patch, measures every check of the old and of
+the new patch with six CNOT moments (five at $d=3$), and measures the trailing
+line of data qubits. The check basis at a measure qubit stays fixed, so two
+rounds alternate. A four-qubit check is a bulk check and a two-qubit check is
+a boundary check; the number of bulk checks and of boundary checks in each
+line grows with $d$, while each bulk check keeps four data qubits and each
+boundary check two. In both rounds a bulk check visits its data in an order set
+by its basis and by the parity of its position, counted orthogonal to the
+motion. The checks next to the four boundaries use other orders:
+
+- behind the trailing line of data qubits, boundary checks are measured for
+  the last time, and the bulk checks next to them shrink to boundary checks
+  or leave;
+- ahead of the old leading line of data qubits, boundary checks grow to bulk
+  checks, new bulk checks appear, and new boundary checks close the patch;
+- at the two boundaries parallel to the motion, the boundary checks and the
+  bulk checks next to them start later, so no data qubit is used twice in a
+  moment.
+
+The measured trailing data qubit of the middle line carries the logical
+parity parallel to the motion; the line of checks the other middle line
+crosses carries the orthogonal one.
+
+The shorter round of five moments is used only at $d=3$. Whether a round of
+five moments exists at $d \ge 5$ is not known. Against the slow slide
+`[UR,UL]`, which moves the patch by the
+same cell, one walk block `[U]` uses 7 fewer qubits and 20 fewer moments at
+$d=3$, 14 fewer qubits and 24 fewer moments at $d=5$, and 21 fewer qubits and 32
+fewer moments at $d=7$. These counts are the physical qubits and the moments of
+the compiled circuit of the block.
 
 Temporal pipes attach at the start and end. An exposed endpoint provides
 preparation or readout. The examples display one elementary round of the

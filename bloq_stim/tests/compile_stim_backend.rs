@@ -433,7 +433,7 @@ fn explicit_step_words_emit_deterministic_memory_stim() {
             // That word takes 6 extra rounds, c = 6, and `c < d` refuses it
             // at d = 3 and d = 5.
             if modifiers == "steps=UR,UR,DL,DL,[UR,UL]" {
-                walk_step_count(distance, (0, 1), modifiers).unwrap_err();
+                assert_refused_by_the_extra_round_cap(distance, modifiers, 6);
                 continue;
             }
             let text = step_word_memory_stim(distance, modifiers);
@@ -441,6 +441,71 @@ fn explicit_step_words_emit_deterministic_memory_stim() {
             let circuit: Circuit = text.parse().unwrap();
             assert_eq!(circuit.num_observables(), 1, "{modifiers} d{distance}");
             circuit.detector_error_model().unwrap();
+        }
+        // Spellings of the same letters compile to one circuit. The fill of
+        // the last two never repeats at d = 3.
+        for modifiers in ["steps=U,[U]", "steps=U,U,U,U,[U]", "steps=U,U,[U],U,U"] {
+            assert_eq!(
+                step_word_memory_stim(distance, modifiers),
+                step_word_memory_stim(distance, "step=axial"),
+                "{modifiers} d{distance}"
+            );
+        }
+        // Words of axial full steps with a head or a tail, some of which
+        // leave the line of motion and return.
+        for modifiers in [
+            "steps=U,D,[U]",
+            "steps=[U],D,U",
+            "steps=[U,U]",
+            "steps=R,L,[U]",
+            "steps=R,[U],L",
+        ] {
+            // Two rounds more than a walk of its kind, c = 3: refused at
+            // d = 3, where `c < d` fails, and built at d = 5.
+            if distance == 3 && modifiers != "steps=[U,U]" {
+                assert_refused_by_the_extra_round_cap(distance, modifiers, 3);
+                continue;
+            }
+            let text = step_word_memory_stim(distance, modifiers);
+            let circuit: Circuit = text.parse().unwrap();
+            assert_eq!(circuit.num_observables(), 1, "{modifiers} d{distance}");
+            circuit.detector_error_model().unwrap();
+        }
+    }
+}
+
+/// A memory experiment whose middle block walks by axial full steps: every
+/// detector and the logical observable must be deterministic for each
+/// boundary orientation and direction of motion.
+#[test]
+fn walks_of_axial_full_steps_emit_deterministic_memory_stim() {
+    for distance in [3, 5] {
+        let ctx = make_context(distance);
+        for kind in ["ZXZ", "ZXX", "XZZ", "XZX"] {
+            for (x, y) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+                let blog = format!(
+                    "BLOG 1.0\n\
+                     0: {kind} [0,0,0]\n\
+                     1: walk {kind} [0,0,1] -> [{x},{y},2] step=axial\n\
+                     2: {kind} [{x},{y},3]\n\
+                     [0,0,0] -> +Z\n\
+                     [{x},{y},2] -> +Z\n"
+                );
+                let graph = bloq_graph::parse_blog_to_graph(&blog).unwrap();
+                let program = ctx.compile(&graph).unwrap().bloq;
+                let circuit: Circuit = emit_bloq_stim(&program).unwrap().parse().unwrap();
+                assert_eq!(circuit.num_observables(), 1, "{kind} ({x},{y}) d{distance}");
+                // Each of the d + 1 rounds adds d^2 + d - 2 detectors:
+                // one per check of the patch and one per two-qubit check that
+                // enters or leaves. The two cubes add d^2 - 1 per round.
+                let d = u64::from(distance);
+                assert_eq!(
+                    circuit.num_detectors(),
+                    (d + 1) * (d * d + d - 2) + 2 * d * (d * d - 1),
+                    "{kind} ({x},{y}) d{distance}"
+                );
+                circuit.detector_error_model().unwrap();
+            }
         }
     }
 }
@@ -461,18 +526,38 @@ fn turned_step_word(modifiers: &str, movement: (i32, i32)) -> String {
     format!("steps={}", turned.steps())
 }
 
+/// Number of moments of the circuit that hold a CX gate.
+fn cx_moment_count(circuit: &Circuit) -> usize {
+    circuit
+        .flattened()
+        .to_string()
+        .split("TICK")
+        .filter(|moment| moment.lines().any(|line| line.trim().starts_with("CX ")))
+        .count()
+}
+
 /// A memory experiment whose middle block walks by a word with a head or a
 /// tail, for a top boundary and a memory of either basis and every direction
-/// of motion. Every detector and the observable must be deterministic.
+/// of motion. Every detector and the observable must be deterministic. A
+/// word of axial full steps takes the round of its distance for every
+/// letter, also in the head and the tail: five CX moments at d = 3 and six
+/// above, beside the four of each of the cubes' rounds.
 #[test]
 fn step_words_with_a_head_or_a_tail_emit_deterministic_memory_stim() {
     for distance in [3, 5] {
         let ctx = make_context(distance);
-        // The word in `+y`.
-        for modifiers in [
-            "steps=UR,[UL,UR],UL",
-            "steps=UL,UL,[UR,UL],UR,UR",
-            "steps=UR,UL,UR,[UL,UR],UL,UR,UL",
+        let d = distance as usize;
+        // The word in `+y` and its number of axial full steps, if it is made
+        // of them.
+        for (modifiers, axial_rounds) in [
+            ("steps=U,[U]", Some(d + 1)),
+            ("steps=U,U,[U],U", Some(d + 1)),
+            ("steps=R,[U],L", Some(d + 3)),
+            ("steps=L,R,[U]", Some(d + 3)),
+            ("steps=[U],L,R", Some(d + 3)),
+            ("steps=UR,[UL,UR],UL", None),
+            ("steps=UL,UL,[UR,UL],UR,UR", None),
+            ("steps=UR,UL,UR,[UL,UR],UL,UR,UL", None),
         ] {
             for kind in ["ZXZ", "ZXX", "XZZ", "XZX"] {
                 for (x, y) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
@@ -487,10 +572,33 @@ fn step_words_with_a_head_or_a_tail_emit_deterministic_memory_stim() {
                     );
                     let case = format!("{kind} ({x},{y}) {word} d{distance}");
                     let graph = bloq_graph::parse_blog_to_graph(&blog).expect(&case);
+                    // Two rounds more than a walk of its kind, c = 3: refused
+                    // at d = 3, where `c < d` fails.
+                    if distance == 3 && axial_rounds == Some(d + 3) {
+                        let error = ctx.compile(&graph).unwrap_err();
+                        assert!(
+                            matches!(
+                                &error,
+                                bloq_compile::CompileError::WalkingConstruction(
+                                    bloq_compile::WalkError::StepWordTooManyExtraRounds(cap)
+                                ) if cap.extra == 3 && cap.max_extra == 2
+                            ),
+                            "{case}: refused for another reason: {error}"
+                        );
+                        continue;
+                    }
                     let program = ctx.compile(&graph).expect(&case).bloq;
                     let circuit: Circuit = emit_bloq_stim(&program).unwrap().parse().unwrap();
                     assert_eq!(circuit.num_observables(), 1, "{case}");
                     circuit.detector_error_model().expect(&case);
+                    if let Some(rounds) = axial_rounds {
+                        let moments = if distance == 3 { 5 } else { 6 };
+                        assert_eq!(
+                            cx_moment_count(&circuit),
+                            2 * d * 4 + rounds * moments,
+                            "{case}"
+                        );
+                    }
                 }
             }
         }
@@ -519,6 +627,19 @@ fn walk_memory_program(distance: u32, kind: &str, movement: (i32, i32), modifier
     let case = format!("{kind} ({x},{y}) {modifiers} d{distance}");
     let graph = bloq_graph::parse_blog_to_graph(&blog).expect(&case);
     make_context(distance).compile(&graph).expect(&case).bloq
+}
+
+/// Asserts that the step word `modifiers`, walking one cell in `+y`, is
+/// refused at `distance` only because it takes `extra` extra rounds, which is
+/// not less than `distance`.
+fn assert_refused_by_the_extra_round_cap(distance: u32, modifiers: &str, extra: u32) {
+    match walk_step_count(distance, (0, 1), modifiers) {
+        Err(bloq_graph::StepWordError::TooManyExtraRounds(cap)) => {
+            assert_eq!(cap.extra, extra, "{modifiers} d{distance}");
+            assert_eq!(cap.max_extra, distance - 1, "{modifiers} d{distance}");
+        }
+        other => panic!("{modifiers} d{distance}: expected the extra round cap, got {other:?}"),
+    }
 }
 
 /// The number of rounds the walk of [`walk_memory_program`] takes, or why
@@ -553,16 +674,24 @@ fn walk_rounds(distance: u32, movement: (i32, i32), modifiers: &str) -> u32 {
         .expect("the word ends at its cell")
 }
 
-/// The documented example words of diagonal half steps keep the code
-/// distance between two cubes, for the X and the Z memory and a top boundary
-/// of either basis: gliding and the slow slide in `2d + 2` rounds, and the
-/// wiggle, a walk in place that is a memory (arXiv:2302.02192, section 5.4,
-/// Fig. 16), in `d + 1` rounds.
+/// The documented example words keep the code distance between two cubes,
+/// for the X and the Z memory and a top boundary of either basis: gliding
+/// and the slow slide in `2d + 2` rounds, the fast slide in `d + 1` rounds,
+/// and the wiggle, a walk in place that is a memory (arXiv:2302.02192,
+/// section 5.4, Fig. 16), in `d + 1` rounds.
 fn assert_example_words_keep_the_distance(distance: u32) {
     let two_cells = 2 * distance + 2;
     for (name, movement, modifiers, rounds) in [
         ("gliding", (1, 1), "steps=[UR]", two_cells),
         ("slow slide", (0, 1), "steps=[UR,UL]", two_cells),
+        ("fast slide", (0, 1), "steps=[U]", distance + 1),
+        ("fast slide", (0, 1), "step=axial", distance + 1),
+        (
+            "walk in place of axial full steps",
+            (0, 0),
+            "steps=[U,D]",
+            distance + 1,
+        ),
         ("wiggle", (0, 0), "steps=[UR,DL]", distance + 1),
         ("wiggle", (0, 0), "steps=[UL,DR]", distance + 1),
         ("wiggle", (0, 0), "", distance + 1),
@@ -592,6 +721,65 @@ fn example_words_keep_the_distance_d3() {
 #[test]
 fn example_words_keep_the_distance_d5() {
     assert_example_words_keep_the_distance(5);
+}
+
+/// The fast slide with the top boundary of basis `top`, in the direction
+/// `movement`, has graphlike distance `distance` for a memory of either
+/// basis. In `ZXZ` the middle letter is the basis of the top boundary and
+/// the last one the basis of the memory.
+fn assert_fast_slide_keeps_the_graphlike_distance(top: char, movement: (i32, i32), distance: u32) {
+    for memory in ['X', 'Z'] {
+        let other = if top == 'X' { 'Z' } else { 'X' };
+        let kind = format!("{other}{top}{memory}");
+        let case = format!("fast slide {kind} {movement:?} d{distance}");
+        assert_eq!(
+            walk_rounds(distance, movement, "step=axial"),
+            distance + 1,
+            "{case}"
+        );
+        let program = walk_memory_program(distance, &kind, movement, "step=axial");
+        let quiet: Circuit = emit_bloq_stim(&program).expect(&case).parse().expect(&case);
+        assert_eq!(quiet.num_observables(), 1, "{case}");
+        quiet.detector_error_model().expect(&case);
+        let noisy: Circuit = emit_bloq_stim_with_stim_noise(&program, &uniform_depolarizing())
+            .expect(&case)
+            .parse()
+            .expect(&case);
+        let measured = common::graphlike_distance(&noisy).expect(&case);
+        assert_eq!(measured, distance as usize, "{case}");
+    }
+}
+
+/// One test per fast slide case and distance, so that one failing case does
+/// not hide the others.
+macro_rules! fast_slide_distance_tests {
+    ($($name:ident: $top:literal, $movement:expr, $distance:literal;)*) => {
+        $(
+            #[test]
+            fn $name() {
+                assert_fast_slide_keeps_the_graphlike_distance($top, $movement, $distance);
+            }
+        )*
+    };
+}
+
+fast_slide_distance_tests! {
+    fast_slide_top_x_plus_x_keeps_the_graphlike_distance_d3: 'X', (1, 0), 3;
+    fast_slide_top_x_minus_x_keeps_the_graphlike_distance_d3: 'X', (-1, 0), 3;
+    fast_slide_top_x_plus_y_keeps_the_graphlike_distance_d3: 'X', (0, 1), 3;
+    fast_slide_top_x_minus_y_keeps_the_graphlike_distance_d3: 'X', (0, -1), 3;
+    fast_slide_top_z_plus_x_keeps_the_graphlike_distance_d3: 'Z', (1, 0), 3;
+    fast_slide_top_z_minus_x_keeps_the_graphlike_distance_d3: 'Z', (-1, 0), 3;
+    fast_slide_top_z_plus_y_keeps_the_graphlike_distance_d3: 'Z', (0, 1), 3;
+    fast_slide_top_z_minus_y_keeps_the_graphlike_distance_d3: 'Z', (0, -1), 3;
+    fast_slide_top_x_plus_x_keeps_the_graphlike_distance_d5: 'X', (1, 0), 5;
+    fast_slide_top_x_minus_x_keeps_the_graphlike_distance_d5: 'X', (-1, 0), 5;
+    fast_slide_top_x_plus_y_keeps_the_graphlike_distance_d5: 'X', (0, 1), 5;
+    fast_slide_top_x_minus_y_keeps_the_graphlike_distance_d5: 'X', (0, -1), 5;
+    fast_slide_top_z_plus_x_keeps_the_graphlike_distance_d5: 'Z', (1, 0), 5;
+    fast_slide_top_z_minus_x_keeps_the_graphlike_distance_d5: 'Z', (-1, 0), 5;
+    fast_slide_top_z_plus_y_keeps_the_graphlike_distance_d5: 'Z', (0, 1), 5;
+    fast_slide_top_z_minus_y_keeps_the_graphlike_distance_d5: 'Z', (0, -1), 5;
 }
 
 /// A walk in place of `d + 1` rounds runs in the same two time layers as a
@@ -647,6 +835,19 @@ fn assert_step_words_keep_the_distance(distance: u32) {
         ("steps=UR,UR,DL,DL,[UR,UL]", true),
         ("steps=UL,UL,[UR,UL],UR,UR", true),
     ];
+    const AXIAL: [(&str, bool); 11] = [
+        ("steps=U,U,U,U,[U]", false),
+        ("steps=U,U,[U],U,U", false),
+        ("steps=U,[U]", false),
+        ("steps=U,U,[U],U", false),
+        ("steps=[U,U]", false),
+        ("steps=R,[U],L", true),
+        ("steps=L,R,[U]", true),
+        ("steps=[U],R,L", true),
+        ("steps=U,D,[U]", true),
+        ("steps=[U],D,U", true),
+        ("steps=R,L,[U]", true),
+    ];
     let assert_distance = |text: &str, case: &str| {
         let noisy: Circuit = text.parse().expect(case);
         assert!(noisy.num_observables() > 0, "{case}: no observable");
@@ -654,19 +855,22 @@ fn assert_step_words_keep_the_distance(distance: u32) {
         assert_eq!(measured, distance as usize, "{case}");
     };
     for kind in ["ZXZ", "ZXX", "XZZ", "XZX"] {
-        for (shorthand, words) in [("", &DIAGONAL[..])] {
+        for (shorthand, words) in [("", &DIAGONAL[..]), ("step=axial", &AXIAL[..])] {
             let reference = noisy_step_word_memory_stim(distance, kind, shorthand);
             assert_distance(&reference, &format!("{kind} {shorthand} d{distance}"));
             for &(modifiers, own_circuit) in words {
                 let case = format!("{kind} {modifiers} d{distance}");
-                // `c = 6` for this word: refused at d = 3 and d = 5, where
-                // `c < d` fails.
+                // `c = 6` for the first word: refused at d = 3 and d = 5,
+                // where `c < d` fails. `c = 3` for the axial words that leave
+                // the line of motion and return: refused at d = 3 only.
                 if let Err(error) = walk_step_count(distance, (0, 1), modifiers) {
                     assert!(
                         matches!(error, bloq_graph::StepWordError::TooManyExtraRounds(_)),
                         "{case}: refused for another reason: {error}"
                     );
-                    assert_eq!(modifiers, "steps=UR,UR,DL,DL,[UR,UL]", "{case}");
+                    let refused = modifiers == "steps=UR,UR,DL,DL,[UR,UL]"
+                        || (distance == 3 && AXIAL[5..].iter().any(|word| word.0 == modifiers));
+                    assert!(refused, "{case}");
                     continue;
                 }
                 let text = noisy_step_word_memory_stim(distance, kind, modifiers);
@@ -689,6 +893,54 @@ fn step_words_keep_the_distance_d3() {
 #[test]
 fn step_words_keep_the_distance_d5() {
     assert_step_words_keep_the_distance(5);
+}
+
+/// Two walks next to each other take their own qubits, whatever their words.
+/// Two walks one behind the other pass the graph, whatever their words. If
+/// both have axial letters the compiler keeps them as two nodes and the qubit
+/// check refuses them, naming both blocks.
+#[test]
+fn axial_walks_one_behind_the_other_are_refused_and_side_by_side_compile() {
+    let walks = |second_start: &str, second_end: &str, first: &str, second: &str| {
+        bloq_graph::parse_blog_to_graph(&format!(
+            "BLOG 1.0\n\
+             0: walk ZXZ [0,0,0] -> [0,1,1] {first}\n\
+             1: walk ZXZ {second_start} -> {second_end} {second}\n"
+        ))
+        .expect("the graph accepts the walks")
+    };
+    for (first, second) in [
+        ("steps=U,[U]", "step=axial"),
+        ("step=axial", "step=axial"),
+        ("steps=U,[U]", "steps=U,[U]"),
+    ] {
+        let behind = walks("[0,1,0]", "[0,2,1]", first, second);
+        for distance in [3, 5] {
+            let error = make_context(distance)
+                .compile(&behind)
+                .expect_err("both walks use the line of checks between them");
+            match &error {
+                bloq_compile::CompileError::OverlappingNodeQubit {
+                    first_blocks,
+                    second_blocks,
+                    round,
+                    ..
+                } => {
+                    let blocks = [first_blocks.as_str(), second_blocks.as_str()];
+                    assert!(blocks.contains(&"[(0,0,0)]"), "{first} | {second}: {error}");
+                    assert!(blocks.contains(&"[(0,1,0)]"), "{first} | {second}: {error}");
+                    assert_eq!(*round, 1, "{first} | {second} d={distance}: {error}");
+                }
+                other => panic!("{first} | {second} d={distance}: unexpected {other:?}"),
+            }
+        }
+        let beside = walks("[1,0,0]", "[1,1,1]", first, second);
+        for distance in [3, 5] {
+            let program = make_context(distance).compile(&beside).unwrap().bloq;
+            let circuit: Circuit = emit_bloq_stim(&program).unwrap().parse().unwrap();
+            circuit.detector_error_model().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -754,3 +1006,64 @@ fn spatial_hadamard_undetectable_distance_d7() {
 // (`cz`, `spatial_hadamard`) are the exception in the other direction: the wall
 // is not distance preserving, and they pin the measured weights the corpus
 // carries instead.
+
+/// The physical qubits that a gate of the circuit acts on, and its moments
+/// (TICK instructions).
+fn qubits_and_moments(circuit: &Circuit) -> (usize, usize) {
+    let mut qubits = std::collections::BTreeSet::new();
+    let mut moments = 0;
+    for item in &circuit.flattened() {
+        let CircuitItem::Instruction(instruction) = item else {
+            panic!("a flattened circuit has no repeat block");
+        };
+        if instruction.name() == "TICK" {
+            moments += 1;
+        }
+        qubits.extend(
+            instruction
+                .targets()
+                .iter()
+                .filter_map(|target| target.qubit_value()),
+        );
+    }
+    (qubits.len(), moments)
+}
+
+/// The walk of axial full steps `[U]` against the diagonal walk that moves the
+/// patch by the same cell: the slow slide `[UR,UL]`, which is also the walk
+/// without a step word. The physical qubits and the moments of the whole
+/// block are counted on the compiled circuits; the savings are the numbers
+/// that `docs/circuit-constructions.md` states.
+#[test]
+fn axial_full_steps_use_fewer_qubits_and_moments_than_the_slow_slide() {
+    // (distance, qubits saved, moments saved)
+    for (distance, saved_qubits, saved_moments) in [(3, 7, 20), (5, 14, 24), (7, 21, 32)] {
+        for kind in ["ZXZ", "ZXX", "XZZ", "XZX"] {
+            let walk = |modifiers: &str| {
+                let blog = format!("BLOG 1.0\n0: walk {kind} [0,0,0] -> [0,1,1] {modifiers}\n");
+                let graph = bloq_graph::parse_blog_to_graph(&blog).expect(modifiers);
+                let program = make_context(distance)
+                    .compile(&graph)
+                    .expect(modifiers)
+                    .bloq;
+                emit_bloq_stim(&program)
+                    .expect(modifiers)
+                    .parse::<Circuit>()
+                    .expect(modifiers)
+            };
+            let slow = walk("steps=[UR,UL]");
+            assert_eq!(
+                slow,
+                walk(""),
+                "{kind} d{distance}: the default is the slow slide"
+            );
+            let (slow_qubits, slow_moments) = qubits_and_moments(&slow);
+            let (axial_qubits, axial_moments) = qubits_and_moments(&walk("steps=[U]"));
+            assert_eq!(
+                (slow_qubits - axial_qubits, slow_moments - axial_moments),
+                (saved_qubits, saved_moments),
+                "{kind} d{distance}"
+            );
+        }
+    }
+}
